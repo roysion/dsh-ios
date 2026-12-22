@@ -17,11 +17,13 @@ export const LAUNCH_TOKEN = 'test-launch-token'
 /** Cookie the fake DSH mints and later requires. */
 export const OWNER_COOKIE = 'dsh-auth-test=cookie-value'
 
-/** Logger that keeps output out of the test report. */
+/** Logger that keeps routine output out of the report but surfaces warnings.
+ * A failing request logs through `warn`, and CI needs that line to diagnose a
+ * platform-specific failure, so warnings and errors go to stderr. */
 export const quietLogger = {
   info: () => {},
-  warn: () => {},
-  error: () => {},
+  warn: (...args) => { console.error('[plugin warn]', ...args) },
+  error: (...args) => { console.error('[plugin error]', ...args) },
 }
 
 /**
@@ -109,9 +111,13 @@ export async function startFakeDsh() {
  * @param {object} [overrides] - configuration overrides.
  * @param {object} [options] - harness options.
  * @param {boolean} [options.publishToken] - whether the fake host publishes a launch token.
+ * @param {object} [options.network] - network-controller overrides (`interfaces`, `detect`,
+ *   `publisherFactory`), so reachability tests never touch the real interfaces.
+ * @param {(profile: object) => Promise<{host: string, port: number}>} [options.rebind] - stand-in for the
+ *   listener rebind, for address ranges that cannot be bound on the test machine.
  * @returns {Promise<object>} the running harness.
  */
-export async function startAccess(overrides = {}, { publishToken = true } = {}) {
+export async function startAccess(overrides = {}, { publishToken = true, network, rebind } = {}) {
   const stateDir = await mkdtemp(join(tmpdir(), 'ios-access-test-'))
   const fake = await startFakeDsh()
   const config = resolveConfig({
@@ -133,11 +139,14 @@ export async function startAccess(overrides = {}, { publishToken = true } = {}) 
     config,
     logger: quietLogger,
     upstreamOrigin: () => new URL(fake.origin),
+    network,
   })
+  if (rebind !== undefined) app.hooks.rebind = rebind
   const server = createListener(app)
   app.server = server
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve) })
   const address = server.address()
+  app.listen.port = address.port
   const base = `http://127.0.0.1:${String(address.port)}`
 
   /**
