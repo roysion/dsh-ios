@@ -185,6 +185,28 @@ seeing it work:
 | A dismissal hid the banner for good, because nothing reset it | a *different* release on offer clears the dismissal; the same one stays hidden until 稍后/跳过 is undone in settings |
 | Swiping the share sheet or the pairing sheet away left its `item` binding non-nil | both sheets clear it `onDismiss` |
 
+### Core defects found by the deep sweep
+
+The transport sweep went through `Core/` against the Host's TypeScript and found
+these; each is fixed in the same round.
+
+| Severity | Defect | Fix |
+|---|---|---|
+| blocker | every non-image attachment (PDF, zip, text) was refused: `uploadFile` always sent `mediaType`, which selects the Host's *image* branch, and that branch accepts only png/jpeg/webp/gif | only a type the Host accepts is sent; anything else goes through the stream branch with no type at all |
+| blocker | normal camera-roll photos are HEIC, which the same branch rejects — it would only ever fail on a real phone | non-accepted photos are re-encoded to JPEG before queueing |
+| blocker | two concurrent `connect()` calls opened two `$events` generations and the loser's ready-waiter was never resolved, so `connectIfNeeded()` could hang forever (list + chat, or pull-to-refresh during the first connect) | `connect()` is single-flight; a superseded `$events` generation fails its waiter instead of orphaning it |
+| major | a superseded `$events` pump reported its loss against the *current* generation, tearing down the fresh one on every reconnect | the pump reports against the generation it was opened for |
+| major | the approval card could never show the command: the Host's approval event has no `command`, and the desktop resolves it from the log | the tool call's `arguments` are matched by `callId` and shown |
+| major | the chat title was read from `projections.title`, but the Host nests it at `projections.values.title` | read the nested path (flat shape still accepted) |
+| major | re-pairing or revoking left open chats bound to the dead `HostSession`, so they kept failing with `needsPairing` | pairing, revoke and remove all drop that host's chat models |
+| minor | a hard 401 was marked retryable, so a revoked device burned six retries before reporting | 401 is not retryable |
+| minor | a `session/list` row without a `sessionId` decoded to an empty id and collided in `ForEach` | empty ids are dropped |
+
+Still open (deliberately, with reasons in the next section): subagent-raised
+approvals are filtered out of the parent chat and there is no child-session
+screen; chat models and their `session/follow` streams are not released when a
+chat is closed; `workspace/follow` has no test coverage of a reconnect mid-stream.
+
 Not yet verified, and why:
 
 - **Anything on a real iPhone.** The client compiles in CI but has never been
