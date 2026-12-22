@@ -95,6 +95,12 @@ test('the runtime dictionaries match the package locale resources', async () => 
   }
 })
 
+test('the advertised plugin version matches package.json', async () => {
+  const { VERSION } = await import('../lib/util.js')
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(VERSION, pkg.version, 'lib/util.js VERSION and package.json must not drift')
+})
+
 test('package locale resources carry the display metadata the plugin manager reads', async () => {
   for (const locale of ['en', 'zh']) {
     const resource = JSON.parse(await readFile(new URL(`../locale/${locale}.json`, import.meta.url), 'utf8'))

@@ -11,7 +11,11 @@ import { basename, dirname, join, resolve } from 'node:path'
 /** Wire protocol revision spoken by `/ios/*` and the management API. */
 export const PROTOCOL = '1'
 /** Kept in step with `package.json`; the bundle is loaded from disk, never from the registry. */
-export const VERSION = '0.1.0'
+/**
+ * Version advertised by `/ios/health`. Kept in step with `package.json` by a
+ * test, because the two numbers mean the same thing to the app and to npm.
+ */
+export const VERSION = '0.2.0'
 
 /** Errors answered to a client as `{"error":code,"message":...}`. */
 export class AccessError extends Error {
