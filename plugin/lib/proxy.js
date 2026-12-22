@@ -29,6 +29,10 @@ const HOP_BY_HOP = new Set([
 /** Request headers the proxy owns: never copied from the app to DSH. */
 const OWNED_REQUEST_HEADERS = new Set(['authorization', 'x-device-id', 'cookie', 'host'])
 
+/** Largest request body buffered so the one authorised retry can replay it. */
+const REPLAY_BODY_MAX = 16 * 1024 * 1024
+
+
 /**
  * Whether an upgrade request targets the single allowed path.
  * @param {string} pathname - request pathname.
@@ -125,11 +129,25 @@ async function dispatch(app, req, res, url) {
  * @param {URL} url - parsed request target.
  */
 async function proxyHttp(app, req, res, url) {
-  const cached = app.upstream.cookie !== undefined
-  const cookie = await app.upstream.ensureCookie()
   const path = `${url.pathname}${url.search}`
-  const headers = filterRequestHeaders(req.headers, cookie)
   const hasBody = req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined
+  // A body small enough to hold in memory is buffered so the single authorised
+  // retry below can replay it: another client's `/connect` exchange can revoke
+  // this plugin's owner Cookie at any moment, and the next request then meets a
+  // 401 that must be retried rather than surfaced to the app.
+  const replayable = hasBody && Number(req.headers['content-length'] ?? 0) <= REPLAY_BODY_MAX
+  let body
+  if (replayable) {
+    try {
+      body = await readBoundedBody(req, app.config.maxBodyBytes)
+    } catch (error) {
+      respondFailure(app, res, error)
+      return
+    }
+  }
+  let cookie = await app.upstream.ensureCookie()
+  let headers = filterRequestHeaders(req.headers, cookie)
+  if (body !== undefined) headers['content-length'] = String(body.length)
   let retried = false
   let settled = false
   const finish = () => {
@@ -152,16 +170,19 @@ async function proxyHttp(app, req, res, url) {
         response.resume()
         return
       }
-      // A rejected Cookie is refreshed once for a body-less request; a request
-      // that carried a body is answered as-is so the app can retry with the
-      // Cookie the proxy has just renewed.
-      if ((response.statusCode === 401 || response.statusCode === 403) && cached && !hasBody && !retried) {
+      const rejected = response.statusCode === 401 || response.statusCode === 403
+      // Retry at most once, and only when the request can be replayed exactly:
+      // a buffered body, or no body at all. A request already streaming a large
+      // body is answered as-is so the app can retry with the renewed Cookie.
+      if (rejected && !retried && (body !== undefined || !hasBody)) {
         retried = true
         app.upstream.invalidate()
         response.resume()
         void app.upstream.ensureCookie()
           .then((fresh) => {
-            headers.cookie = fresh
+            cookie = fresh
+            headers = { ...headers, cookie: fresh }
+            if (settled) return
             attempt()
           })
           .catch((error) => {
@@ -171,7 +192,7 @@ async function proxyHttp(app, req, res, url) {
         return
       }
       finish()
-      if (response.statusCode === 401 || response.statusCode === 403) app.upstream.invalidate()
+      if (rejected) app.upstream.invalidate()
       res.writeHead(response.statusCode ?? 502, filterResponseHeaders(response.headers))
       response.pipe(res)
       response.once('error', () => { res.destroy() })
@@ -187,6 +208,10 @@ async function proxyHttp(app, req, res, url) {
         upstream.destroy()
       }
     })
+    if (body !== undefined) {
+      upstream.end(body)
+      return
+    }
     if (!hasBody) {
       upstream.end()
       return
@@ -207,6 +232,23 @@ async function proxyHttp(app, req, res, url) {
     req.on('error', () => { upstream.destroy() })
   }
   attempt()
+}
+
+/**
+ * Read a request body into one buffer, refusing more than `limit` bytes.
+ * @param {import('node:http').IncomingMessage} req - request to drain.
+ * @param {number} limit - maximum accepted size.
+ * @returns {Promise<Buffer>} the complete body.
+ */
+async function readBoundedBody(req, limit) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of req) {
+    total += chunk.length
+    if (total > limit) throw new AccessError(413, 'BODY_TOO_LARGE', `request body exceeds ${String(limit)} bytes`)
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks)
 }
 
 /**
