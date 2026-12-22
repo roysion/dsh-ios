@@ -88,11 +88,14 @@ their `weak self` *inside* the `Task` hop, which is a capture of a mutable
 binding in concurrently-executing code; the weak reference is now resolved
 before the hop.
 
-Because no Swift toolchain exists on the build host, the Core layer is also
-type-checked and its tests executed off-device against a Linux Swift 5.9
-toolchain with small stand-ins for `Combine`, `Security`, `CryptoKit` and
-`XCTest` (13 sources + 7 test files, 0 type errors). That harness is a local
-development aid only — `ios-tests.yml` on macOS remains the authoritative gate.
+Because no Swift toolchain exists on the build host, the Core layer and all
+seven test files are additionally type-checked off-device against a Linux Swift
+5.9 toolchain, with small stand-ins for `Combine`, `Security`, `CryptoKit` and
+`XCTest` (13 sources + 7 test files, **0 type errors**). Executing the tests
+there is not yet reliable — the `@MainActor` `HostStore` cases stall on Linux,
+which looks like a harness limitation rather than a product bug — so the harness
+is used for type-checking only and `ios-tests.yml` on macOS stays the
+authoritative gate for behaviour.
 
 Not yet verified, and why:
 
