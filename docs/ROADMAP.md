@@ -119,8 +119,14 @@ the requirement it cannot meet (public address without TLS, overlay address that
 is not Tailscale/ZeroTier, missing public origin, nothing ticked) and disables
 the button, instead of showing the same generic failure for every choice.
 
-Plugin version 0.2.0; client `v0.1.3`. `SETTINGS_VERSION` is 2 — a version-1
-`settings.json` (a single `bindAddress`) still loads as a one-listener selection.
+Plugin version 0.2.0; client `v0.1.3` (1,478,598 bytes, build 12, ATS
+`NSAllowsLocalNetworking` asserted in CI). `SETTINGS_VERSION` is 2 — a
+version-1 `settings.json` (a single `bindAddress`) still loads as a
+one-listener selection. Verified against a real DSH instance booted with the new
+plugin (scratch `DSH_HOME`, port 3547): the selection
+`{mode: lan, bindAddresses: [192.168.88.225, 127.0.0.1]}` returned two listeners,
+both answered `/ios/health`, `/pairing/open` produced a different origin per
+address, and the choice persisted in the version-2 shape.
 
 Not yet verified, and why:
 

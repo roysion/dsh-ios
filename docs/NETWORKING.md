@@ -19,16 +19,22 @@ a selection made in the page is stored in `<dshHome>/ios-access/settings.json`).
 
 | Profile | Listener binds | QR carries | Use it when |
 |---|---|---|---|
-| `lan` | a concrete LAN address (default loopback) | that address | phone and host share a Wi-Fi/Ethernet network |
+| `lan` | every ticked address (default loopback) | the primary ticked address | phone and host share a Wi-Fi/Ethernet network |
 | `overlay` | a Tailscale or ZeroTier address | that address | phone and host are anywhere, connected by your own overlay |
 | `reverse-proxy` | loopback only | your public `https://` origin | you already front DSH with Caddy/nginx and a trusted certificate |
 
 Rules the plugin enforces:
 
 - The listener never binds `0.0.0.0`, `::`, `*` or a zoned address; it binds one
-  concrete literal **(enforced)**.
-- `lan` off loopback requires TLS, because the device token must not cross the
-  LAN in clear text **(enforced)**.
+  concrete literal per listener **(enforced)**.
+- One selection may tick several addresses (up to 8). Each becomes its own
+  listener on the same port, so a phone on the LAN and a phone on a tailnet can
+  both connect; the pairing card picks which origin the QR carries **(enforced)**.
+- A **public** address requires TLS, because the device token must not cross the
+  internet in clear text **(enforced)**. A **private** address — RFC 1918,
+  link-local, CGNAT `100.64.0.0/10`, IPv6 ULA/link-local — may listen in
+  plaintext, which is what a certificate-less home NAS uses and what the app's
+  `NSAllowsLocalNetworking` permits.
 - `overlay` accepts a plaintext listener only on a Tailscale/ZeroTier range
   (`100.64.0.0/10`, `10.147.0.0/16`, `fd7a:115c:a1e0::/48`), where the overlay
   already encrypts the hop; every other address needs TLS **(enforced)**.
@@ -50,7 +56,7 @@ class:
 | Kind | Recognised from | Notes |
 |---|---|---|
 | `tailscale` | `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `tailscale*` interface | preferred candidate; encrypted transport |
-| `lan` | RFC 1918, IPv6 ULA, plain Ethernet/Wi-Fi | needs TLS off loopback |
+| `lan` | RFC 1918, IPv6 ULA, plain Ethernet/Wi-Fi | private: plaintext allowed; TLS still recommended |
 | `zerotier` | `10.147.0.0/16`, `zt*` interface | same overlay trust as Tailscale |
 | `other` | public, APIPA, unknown | usually needs a reverse proxy |
 | `docker` | `172.17–31.*` on `docker0`/`br-*` | not phone-reachable; see Docker below |
@@ -72,11 +78,12 @@ settings page shows the detected provider or the reason it is off.
    firewall prompt; allow **Private networks only**.
 2. Prefer the `Private` network profile for your Wi-Fi. A `Public` profile blocks
    both the listener and mDNS by default.
-3. LAN mode needs a certificate whose subject/SAN covers the address the phone
-   dials (a DNS name is easier than an IP SAN). iOS rejects self-signed material
-   until the certificate is trusted in **Settings → General → VPN & Device
-   Management**, and iOS 16.3+ additionally requires **Certificate Trust
-   Settings → Enable Full Trust**.
+3. A private LAN address works in plaintext, so no certificate is needed for
+   the normal home case. If you do supply TLS, its subject/SAN must cover the
+   address the phone dials (a DNS name is easier than an IP SAN), and iOS rejects
+   self-signed material until the certificate is trusted in **Settings → General
+   → VPN & Device Management** (iOS 16.3+ also needs **Certificate Trust
+   Settings → Enable Full Trust**).
 4. mDNS: Windows has no built-in responder. Apple Bonjour (installed by iTunes or
    Bonjour Print Services) provides `dns-sd.exe`; when it is on `PATH` the plugin
    delegates to it **(enforced)**. Without Bonjour the plugin falls back to its
@@ -204,9 +211,10 @@ Inside a container, remember:
 3. `dns-sd` ships with macOS, so discovery delegates to it **(enforced)**. mDNS
    also needs Local Network permission, which is why the settings page can show
    "unavailable" even though `dns-sd` exists.
-4. LAN mode needs a certificate for the address/name the phone dials; macOS's own
-   `.local` name is a convenient subject if you control the certificate, but the
-   QR code carries the literal address unless you use a reverse proxy.
+4. A private LAN address works in plaintext. If you want TLS on macOS, the
+   certificate must cover the address/name the phone dials; macOS's own `.local`
+   name is a convenient subject, but the QR code carries the literal address
+   unless you use a reverse proxy.
 
 ## Reverse proxy (Caddy / nginx)
 
