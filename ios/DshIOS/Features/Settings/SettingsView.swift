@@ -98,6 +98,9 @@ struct SettingsView: View {
             modelsSection
             appearanceSection
             diagnosticsSection
+            // GitHub-Release update flow: check, download with progress, share to
+            // the signing app. Shared instance with the banner shown by the app root.
+            UpdateSettingsSection()
             aboutSection
             destructiveSection
         }
