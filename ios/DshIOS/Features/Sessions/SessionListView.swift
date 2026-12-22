@@ -405,8 +405,7 @@ struct SessionListView: View {
         guard !snapshot.isEmpty else {
             let summaries = Dictionary(session.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let ids = SessionGrouping.orderedIds(
-                members: session.sessions.map(\.id),
-                manual: [],
+                members: SessionGrouping.byRecency(session.sessions.map(\.id), summaries: summaries),
                 summaries: summaries,
                 snapshot: snapshot,
                 includeArchived: showArchived)

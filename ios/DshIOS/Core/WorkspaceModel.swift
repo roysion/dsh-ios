@@ -269,73 +269,64 @@ public struct SessionGroup: Identifiable, Equatable {
 
 /// Derive the grouped session list the DSH sidebar shows.
 ///
-/// Ordering rules, taken from `packages/client/ui-workspace/src/client/tree.ts`:
-/// pinned sessions lead their section in pin order, then the workspace's own
-/// manual order, then the remaining members by `updatedAt` (newest first), and
-/// archived sessions last. Workspaces follow the Host's manual order and an
-/// ungrouped bucket closes the list.
+/// Faithful to `packages/client/ui-workspace/src/client/tree.ts`:
+/// * a workspace section lists its `sessionIds` in the Host's own order — that
+///   order *is* the manual order the desktop wrote — with the provisional blank
+///   session first, then pinned rows, then the rest in place;
+/// * a pinned row is *moved to the front of its section*, keeping its relative
+///   order (the registry-wide pin set decides membership, not the order);
+/// * archived rows keep their slot (the app greys them) and disappear entirely
+///   unless the user asked to see them;
+/// * the ungrouped bucket is ordered by recency first, then gets the same
+///   blank/pinned partition;
+/// * sections follow the Host's workspace order and the ungrouped bucket closes
+///   the list.
 public enum SessionGrouping {
     /// Group key of the bucket that holds sessions outside every workspace.
     public static let ungroupedKey = ""
     /// Section title of that bucket.
     public static let ungroupedTitle = "未分组"
 
-    /// Order the members of one section.
-    /// @param members - the section's members, as the Host lists them.
-    /// @param manual - the Host's manual order for those members.
-    /// @param summaries - session metadata, for the recency tiebreak.
+    /// Partition one section into the order DSH renders.
+    /// @param members - members in the section's base order.
+    /// @param summaries - session metadata (`blank` drives the placeholder slot).
     /// @param snapshot - registry state (pins and the archive set).
-    /// @param includeArchived - whether archived sessions stay in the list.
+    /// @param includeArchived - whether archived rows stay visible.
     /// @returns ordered session ids.
     public static func orderedIds(
         members: [String],
-        manual: [String],
         summaries: [String: SessionSummary],
         snapshot: WorkspaceSnapshot,
         includeArchived: Bool
     ) -> [String] {
-        let memberSet = Set(members)
-        var placed = Set<String>()
-        var ordered: [String] = []
-
-        /// @param id - candidate member.
-        /// @returns whether it may be shown in this pass.
-        func admission(_ id: String) -> Bool {
-            memberSet.contains(id) && !placed.contains(id) && (includeArchived || !snapshot.isArchived(id))
-        }
-
-        for id in snapshot.pinnedSessionIds where admission(id) {
-            ordered.append(id)
-            placed.insert(id)
-        }
-        for id in manual where admission(id) {
-            ordered.append(id)
-            placed.insert(id)
-        }
-        let remaining = members
-            .filter { !placed.contains($0) && (includeArchived || !snapshot.isArchived($0)) }
-            .sorted { lhs, rhs in
-                let left = summaries[lhs]?.updatedAt ?? .distantPast
-                let right = summaries[rhs]?.updatedAt ?? .distantPast
-                if left != right { return left > right }
-                return lhs < rhs
+        var blanks: [String] = []
+        var pinned: [String] = []
+        var rest: [String] = []
+        for id in members {
+            let archived = snapshot.isArchived(id)
+            if archived && !includeArchived { continue }
+            if summaries[id]?.blank == true {
+                blanks.append(id)
+            } else if !archived && snapshot.isPinned(id) {
+                pinned.append(id)
+            } else {
+                rest.append(id)
             }
-        ordered.append(contentsOf: remaining)
-        placed.formUnion(remaining)
-
-        if includeArchived {
-            // Archived rows trail their section, still newest first.
-            let archives = members
-                .filter { snapshot.isArchived($0) && !placed.contains($0) }
-                .sorted { lhs, rhs in
-                    let left = summaries[lhs]?.updatedAt ?? .distantPast
-                    let right = summaries[rhs]?.updatedAt ?? .distantPast
-                    if left != right { return left > right }
-                    return lhs < rhs
-                }
-            ordered.append(contentsOf: archives)
         }
-        return ordered
+        return blanks + pinned + rest
+    }
+
+    /// Order ids by recency, newest first, with the identity as a stable tiebreak.
+    /// @param ids - candidate session ids.
+    /// @param summaries - session metadata.
+    /// @returns the ordered ids.
+    public static func byRecency(_ ids: [String], summaries: [String: SessionSummary]) -> [String] {
+        ids.sorted { lhs, rhs in
+            let left = summaries[lhs]?.updatedAt ?? .distantPast
+            let right = summaries[rhs]?.updatedAt ?? .distantPast
+            if left != right { return left > right }
+            return lhs < rhs
+        }
     }
 
     /// Build every section of the list.
@@ -349,7 +340,8 @@ public enum SessionGrouping {
         includeArchived: Bool
     ) -> [SessionGroup] {
         let summaries = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        // Subagent children are not top-level rows in DSH either.
+        // Subagent children are rows under their parent on the desktop, not
+        // top-level sections here.
         let topLevel = sessions.filter { !$0.isSubagent }
         let topLevelIds = Set(topLevel.map(\.id))
         var accounted = Set<String>()
@@ -362,7 +354,6 @@ public enum SessionGrouping {
             accounted.formUnion(members)
             let ordered = orderedIds(
                 members: members,
-                manual: workspace.sessionIds,
                 summaries: summaries,
                 snapshot: snapshot,
                 includeArchived: includeArchived)
@@ -374,9 +365,9 @@ public enum SessionGrouping {
                 sessions: ordered.compactMap { summaries[$0] }))
         }
 
+        let loose = topLevel.filter { !accounted.contains($0.id) }.map(\.id)
         let orderedUngrouped = orderedIds(
-            members: topLevel.filter { !accounted.contains($0.id) }.map(\.id),
-            manual: [],
+            members: byRecency(loose, summaries: summaries),
             summaries: summaries,
             snapshot: snapshot,
             includeArchived: includeArchived)

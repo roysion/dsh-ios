@@ -530,10 +530,13 @@ struct SettingsView: View {
 
     // MARK: Loaded state
 
-    /// Upstream project (the app itself has no public URL baked in: it is built
-    /// from source by whoever signs it).
-    private static let projectURL = URL(string: "https://github.com/deepseek-ai/DSH")!
-    private static let documentationURL = URL(string: "https://github.com/deepseek-ai/DSH/blob/main/README.md")!
+    /// This project's own repository: the app is signed by whoever builds it, so
+    /// the source it came from is the only honest link.
+    private static let projectURL = URL(string: "https://github.com/roysion/dsh-ios")
+        ?? URL(fileURLWithPath: "/")
+    /// The frozen wire contract — what the "协议与安装文档" row actually means.
+    private static let documentationURL = URL(string: "https://github.com/roysion/dsh-ios/blob/main/docs/CONTRACT.md")
+        ?? URL(fileURLWithPath: "/")
 
     private var status: HostStatus {
         store.status(for: host)
@@ -649,7 +652,12 @@ struct SettingsView: View {
             await store.connect(host)
             health = store.health(for: host)
             isConnecting = false
-            if case .offline = status.state {
+            switch status.state {
+            case .connected:
+                report("已连接。", isError: false)
+            case .unauthorized:
+                report("这台主机要求重新配对：回到主机列表，重新扫描配对二维码。", isError: true)
+            default:
                 report("还是连不上。确认手机和主机在同一网络，且主机上的 DSH 正在运行。", isError: true)
             }
         }

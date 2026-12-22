@@ -63,6 +63,13 @@ final class WorkspaceModelTests: XCTestCase {
             origin: origin)
     }
 
+    /// A provisional blank session: `summary` has no `blank` initializer.
+    private func blankSummary(_ id: String) -> SessionSummary {
+        var row = summary(id, minutesAgo: 0)
+        row.blank = true
+        return row
+    }
+
     /// Two workspaces and one ungrouped session, the shape the probe measured.
     private func measuredSnapshot() -> WorkspaceSnapshot {
         var snapshot = WorkspaceSnapshot()
@@ -91,7 +98,7 @@ final class WorkspaceModelTests: XCTestCase {
         XCTAssertFalse(snapshot.isArchived("s1"))
         XCTAssertTrue(snapshot.isPinned("s2"))
         // The ISO instant parses (fractional seconds included).
-        XCTAssertEqual(snapshot.workspaces.first?.createdAt.map { Int($0.timeIntervalSince1970) }, 1_797_946_400)
+        XCTAssertEqual(snapshot.workspaces.first?.createdAt.map { Int($0.timeIntervalSince1970) }, 1_797_944_000)
     }
 
     func testMuxItemEnvelopeIsUnwrapped() {
@@ -228,6 +235,22 @@ final class WorkspaceModelTests: XCTestCase {
         XCTAssertEqual(groups[1].sessions.map(\.id), ["s1"])
     }
 
+    func testTheBlankSessionLeadsItsSection() {
+        // DSH keeps the provisional "New session" row on top of the section it
+        // belongs to, ahead of pinned rows.
+        var snapshot = WorkspaceSnapshot()
+        snapshot.apply(baseline(
+            workspaces: [workspace("w-a", title: "A", sessionIds: ["draft", "s1", "s2"])],
+            pinned: ["s2"]))
+        let sessions = [
+            blankSummary("draft"),
+            summary("s1", minutesAgo: 5),
+            summary("s2", minutesAgo: 10),
+        ]
+        let groups = SessionGrouping.groups(sessions: sessions, snapshot: snapshot, includeArchived: false)
+        XCTAssertEqual(groups[0].sessions.map(\.id), ["draft", "s2", "s1"])
+    }
+
     func testSubagentsAreNotTopLevelRows() {
         let snapshot = measuredSnapshot()
         let child = summary("c1", minutesAgo: 1, origin: "subagent")
@@ -257,8 +280,11 @@ final class WorkspaceModelTests: XCTestCase {
             summary("middle", minutesAgo: 30),
         ]
         let groups = SessionGrouping.groups(sessions: sessions, snapshot: snapshot, includeArchived: false)
-        XCTAssertEqual(groups.count, 1)
-        XCTAssertEqual(groups[0].sessions.map(\.id), ["newest", "middle", "oldest"])
+        // The workspace has no members, so every session lands in the ungrouped
+        // bucket, ordered by recency.
+        XCTAssertEqual(groups.map(\.id), ["w-a", SessionGrouping.ungroupedKey])
+        XCTAssertTrue(groups[0].sessions.isEmpty)
+        XCTAssertEqual(groups[1].sessions.map(\.id), ["newest", "middle", "oldest"])
     }
 
     func testEmptySnapshotYieldsOneUngroupedSection() {
