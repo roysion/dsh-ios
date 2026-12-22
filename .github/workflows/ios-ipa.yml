@@ -50,6 +50,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # The tag is the version: v0.2.0 must publish an app whose
+      # CFBundleShortVersionString is 0.2.0, because the in-app update checker
+      # compares exactly those two values. Dispatch builds keep the project
+      # defaults unless the inputs override them.
+      - name: Resolve version
+        id: ver
+        env:
+          IS_TAG: ${{ github.ref_type }}
+          INPUT_VERSION: ${{ inputs.marketing_version }}
+          INPUT_BUILD: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            VERSION="$INPUT_VERSION"
+          elif [ "$IS_TAG" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION=""
+          fi
+          BUILD="${INPUT_BUILD:-${GITHUB_RUN_NUMBER}}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "resolved version='$VERSION' build='$BUILD'"
+
       # Fail closed: the pinned Xcode must exist, otherwise xcodebuild would fall
       # back to an arbitrary default and the build could pass on the wrong SDK.
       - name: Select pinned Xcode (26.6)
@@ -88,8 +112,8 @@ jobs:
 
       - name: Build (unsigned, generic iOS device)
         env:
-          MARKETING_VERSION: ${{ inputs.marketing_version }}
-          CURRENT_PROJECT_VERSION: ${{ inputs.build_number }}
+          MARKETING_VERSION: ${{ steps.ver.outputs.version }}
+          CURRENT_PROJECT_VERSION: ${{ steps.ver.outputs.build }}
         run: |
           set -euo pipefail
           ARGS=(
@@ -136,6 +160,40 @@ jobs:
             exit 1
           fi
           echo "OK: app is unsigned."
+
+      # The plist is the contract with the in-app update checker and with the
+      # Files app: XcodeGen once regenerated it and silently dropped both
+      # CFBundleShortVersionString (it fell back to 1.0) and UIFileSharingEnabled.
+      - name: Assert the Info.plist contract
+        env:
+          EXPECTED_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          APP=$(find "$DERIVED_DATA/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" -print -quit)
+          PLIST="$APP/Info.plist"
+          short=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
+          identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")
+          echo "CFBundleShortVersionString=$short CFBundleVersion=$bundle CFBundleIdentifier=$identifier"
+          if [ -n "${EXPECTED_VERSION:-}" ] && [ "$short" != "$EXPECTED_VERSION" ]; then
+            echo "::error::Info.plist reports $short but the tag/inputs asked for $EXPECTED_VERSION"
+            exit 1
+          fi
+          case "$short" in [0-9]*.[0-9]*) ;; *)
+            echo "::error::CFBundleShortVersionString '$short' is not a dotted version"; exit 1 ;;
+          esac
+          [ "$identifier" = "dev.dshios.client" ] || {
+            echo "::error::unexpected bundle identifier $identifier"; exit 1; }
+          for key in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
+            value=$(/usr/libexec/PlistBuddy -c "Print :$key" "$PLIST" 2>/dev/null || echo missing)
+            if [ "$value" != "true" ]; then
+              echo "::error::$key is '$value' in the built app; the update share flow needs it"
+              exit 1
+            fi
+          done
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$PLIST" \
+            | grep -qx dshios || { echo "::error::the dshios URL scheme is missing"; exit 1; }
+          echo "OK: Info.plist contract holds."
 
       - name: Package unsigned IPA
         run: |
