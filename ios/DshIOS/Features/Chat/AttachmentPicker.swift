@@ -11,6 +11,7 @@
 
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Compact strip of pending attachments with size and a remove button.
@@ -139,13 +140,31 @@ struct AttachmentPicker: View {
             var loaded: [ChatAttachment] = []
             for item in items {
                 do {
-                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                    guard let raw = try await item.loadTransferable(type: Data.self) else {
                         onError("有一张图片无法读取。")
                         continue
                     }
+                    // A camera-roll photo arrives as HEIC, which the Host's image
+                    // branch does not accept (png/jpeg/webp/gif only). Re-encode
+                    // anything else to JPEG so it is accepted as an image instead
+                    // of being rejected on the first real device.
                     let type = item.supportedContentTypes.first
-                    let mediaType = type?.preferredMIMEType ?? "image/jpeg"
-                    let ext = type?.preferredFilenameExtension ?? "jpg"
+                    let declared = (type?.preferredMIMEType ?? "image/jpeg").lowercased()
+                    let data: Data
+                    let mediaType: String
+                    let ext: String
+                    if SessionApi.hostImageMediaTypes.contains(declared) {
+                        data = raw
+                        mediaType = declared
+                        ext = type?.preferredFilenameExtension ?? "jpg"
+                    } else if let image = UIImage(data: raw), let jpeg = image.jpegData(compressionQuality: 0.85) {
+                        data = jpeg
+                        mediaType = "image/jpeg"
+                        ext = "jpg"
+                    } else {
+                        onError("有一张图片的格式无法转换，已跳过。")
+                        continue
+                    }
                     loaded.append(
                         ChatAttachment(
                             id: UUID().uuidString,

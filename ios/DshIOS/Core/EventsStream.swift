@@ -470,12 +470,17 @@ public final class EventsStream: @unchecked Sendable {
         lock.lock()
         pump?.cancel()
         pump = nil
+        // A caller still waiting on the previous generation would otherwise wait
+        // forever: nothing else ever resolves its waiter.
+        let supersededWaiter = readyWaiter
         readyWaiter = waiter
         handledThisGeneration = []
         clientId = nil
         home = nil
         generation += 1
+        let openedGeneration = generation
         lock.unlock()
+        Task { await supersededWaiter?.resolve(.failure(DshError.closed("superseded by a newer $events generation"))) }
 
         let stream = mux.openStream(method: EventsStream.endpoint, args: [:])
         let task = Task { [weak self] in
@@ -483,9 +488,11 @@ public final class EventsStream: @unchecked Sendable {
                 for try await item in stream {
                     self?.handle(item)
                 }
-                self?.handleLoss(DshError.carrierLost("$events stream ended"))
+                // The pump reports against the generation it was opened for: after
+                // a reconnect its tail must not kill the fresh generation.
+                self?.handleLoss(DshError.carrierLost("$events stream ended"), generation: openedGeneration)
             } catch {
-                self?.handleLoss(DshError.normalize(error))
+                self?.handleLoss(DshError.normalize(error), generation: openedGeneration)
             }
         }
         lock.lock()
@@ -745,9 +752,15 @@ public final class EventsStream: @unchecked Sendable {
     }
 
     /// Invalidates the generation and reports `.lost` once.
-    private func handleLoss(_ error: DshError) {
+    private func handleLoss(_ error: DshError, generation reportedGeneration: Int? = nil) {
         lock.lock()
-        let thisGeneration = generation
+        let thisGeneration = reportedGeneration ?? generation
+        // A superseded pump belongs to an older generation; its loss is already
+        // history and must not tear down the current one.
+        if reportedGeneration != nil && thisGeneration != generation {
+            lock.unlock()
+            return
+        }
         if lostGeneration == thisGeneration {
             lock.unlock()
             return

@@ -639,6 +639,21 @@ public final class SessionApi: @unchecked Sendable {
     public static let pluginManagerListBundles = "pluginManager/listBundles"
     /// The raw-byte route, an HTTP path rather than an RPC endpoint.
     public static let uploadBinaryPath = "/api/session/uploadFileBinary"
+    /// Image types the Host's image branch accepts
+    /// (`attachment-local`: `ImageAttachmentLimits.mediaTypes`). A caller must not
+    /// send any other type as `mediaType`, or the Host refuses the upload as an
+    /// unsupported image instead of accepting it as a file.
+    public static let hostImageMediaTypes: Set<String> = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+
+    /// The `mediaType` query value for one upload: the type when the Host's image
+    /// branch accepts it, otherwise nothing at all.
+    /// @param mediaType - declared MIME type, when known.
+    /// @returns the accepted image type, or nil for a plain file.
+    static func hostImageMediaType(_ mediaType: String?) -> String? {
+        guard let mediaType else { return nil }
+        let lowercased = mediaType.lowercased()
+        return hostImageMediaTypes.contains(lowercased) ? lowercased : nil
+    }
 
     public let transport: any RpcCalling
     /// Raw-byte upload carrier; `nil` when the caller cannot stream.
@@ -735,7 +750,11 @@ public final class SessionApi: @unchecked Sendable {
         } else {
             rows = []
         }
-        return rows.compactMap { row in try? row.decode(as: SessionSummary.self) }
+        return rows
+            .compactMap { row in try? row.decode(as: SessionSummary.self) }
+            // A row that lost its `sessionId` (a Host key change) would decode to
+            // an empty id and collide with every other such row in `ForEach`.
+            .filter { !$0.id.isEmpty }
     }
 
     /// `session/create`.
@@ -1012,9 +1031,11 @@ public final class SessionApi: @unchecked Sendable {
                     query: [
                         URLQueryItem(name: "sessionId", value: sessionId),
                         URLQueryItem(name: "name", value: name),
-                        // The Host reads the declared type from the query and
-                        // requires an opaque body type on this route.
-                        URLQueryItem(name: "mediaType", value: mediaType),
+                        // The query type selects the Host's *image* branch, which
+                        // rejects anything outside png/jpeg/webp/gif; omitting it
+                        // is what routes a PDF/zip/text file through the stream
+                        // branch. So only a type the Host accepts is sent.
+                        URLQueryItem(name: "mediaType", value: SessionApi.hostImageMediaType(mediaType)),
                     ].filter { $0.value?.isEmpty == false },
                     body: data,
                     contentType: "application/octet-stream",

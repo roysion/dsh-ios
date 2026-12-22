@@ -183,9 +183,12 @@ public extension DshError {
         case 400:
             return DshError(code: Code.badRequest, message: detail ?? "bad request (\(endpoint))")
         case 401:
+            // Not retryable: the caller resolves the credential first (one silent
+            // renew, then pairing). Retrying the same rejected token just burns
+            // the follow loop's retries.
             return DshError(
                 code: Code.unauthenticated,
-                retryable: true,
+                retryable: false,
                 message: detail ?? "unauthorized (\(endpoint))")
         case 403:
             // The plugin answers PAIRING_CLOSED / PAIRING_INVALID / identity

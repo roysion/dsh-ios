@@ -63,6 +63,8 @@ public final class HostSession: ObservableObject, Identifiable {
     // MARK: Internals
 
     private var supervisor: Task<Void, Never>?
+    /// The single in-flight connection attempt, shared by every caller.
+    private var connectTask: Task<Void, Error>?
     private var lossWaiters: [CheckedContinuation<Void, Never>] = []
     private var eventObservation: Task<Void, Never>?
     private var workspacePump: Task<Void, Never>?
@@ -156,8 +158,27 @@ public final class HostSession: ObservableObject, Identifiable {
     // MARK: Connecting
 
     /// Opens the socket and `$events`, returning after `ready`.
+    ///
+    /// Single-flight: two screens asking at once (list + chat, or a pull-to-refresh
+    /// during the first connect) used to open two generations, and the loser's
+    /// `ready` waiter was never resolved — its caller waited forever.
     public func connect() async throws {
         if state == .connected, eventsStream.isReady { return }
+        if let inFlight = connectTask {
+            try await inFlight.value
+            return
+        }
+        let task = Task { [weak self] () throws -> Void in
+            guard let self else { return }
+            try await self.performConnect()
+        }
+        connectTask = task
+        defer { connectTask = nil }
+        try await task.value
+    }
+
+    /// The body of one connection attempt; only ``connect()`` calls it.
+    private func performConnect() async throws {
         guard hasCredential else {
             state = .unauthorized
             let failure = DshError.needsPairing(

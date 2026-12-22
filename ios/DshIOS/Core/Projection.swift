@@ -322,6 +322,9 @@ public final class HostChatModel: ObservableObject, ChatModel {
     private var draft: Draft?
     private var assistantRevision: Int?
     private var approvalsByEvent: [String: ApprovalRequest] = [:]
+    /// `callId` → the tool call's `arguments` text, so an approval prompt can show
+    /// what it is asking about (the Host's approval event carries no command).
+    private var toolArgumentsByCallId: [String: String] = [:]
     private var questionsByEvent: [String: QuestionRequest] = [:]
     private var policyTools: Set<String> = []
     private var allowSessionAll = false
@@ -499,8 +502,11 @@ public final class HostChatModel: ObservableObject, ChatModel {
             }
         case .emit(let value):
             applyEmit(value)
-        case .approval(let request):
-            guard request.sessionId.isEmpty || request.sessionId == sessionId else { return }
+        case .approval(let incoming):
+            guard incoming.sessionId.isEmpty || incoming.sessionId == sessionId else { return }
+            // A safety prompt that cannot show the command it is asking about is
+            // worse than useless: fill it in from the tool call it decides.
+            let request = enrich(incoming)
             if allowSessionAll || policyTools.contains(request.toolName) {
                 autoAnswer(request)
             } else {
@@ -686,7 +692,9 @@ public final class HostChatModel: ObservableObject, ChatModel {
         if snapshotCursor > cursor {
             cursor = snapshotCursor
         }
-        if let projectionTitle = object["projections"]?.objectValue?["title"]?.stringValue,
+        // `SessionProjectionBaseline` nests the map: `{asOfSeq, values:{title}}`.
+        if let projectionTitle = object["projections"]?.objectValue?["values"]?.objectValue?["title"]?.stringValue
+            ?? object["projections"]?.objectValue?["title"]?.stringValue,
            !projectionTitle.isEmpty {
             title = projectionTitle
         }
@@ -817,6 +825,28 @@ public final class HostChatModel: ObservableObject, ChatModel {
         }
     }
 
+    /// Fill in the command/arguments an approval request does not carry.
+    ///
+    /// The Host's `user-approval` event has `{agent, toolName, callId?, reason?,
+    /// displayReason?}` — no command. The transcript's `tool/call` for the same
+    /// `callId` has the arguments, which is what the desktop shows.
+    /// @param request - the request as delivered.
+    /// @returns the request, with `command` set when the transcript knows it.
+    private func enrich(_ request: ApprovalRequest) -> ApprovalRequest {
+        guard request.command == nil, let callId = request.callId, !callId.isEmpty else { return request }
+        guard let arguments = toolArgumentsByCallId[callId] else { return request }
+        return ApprovalRequest(
+            eventId: request.eventId,
+            sessionId: request.sessionId,
+            toolName: request.toolName,
+            callId: request.callId,
+            command: arguments,
+            reason: request.reason,
+            risk: request.risk,
+            displayReason: request.displayReason,
+            raw: request.raw)
+    }
+
     // MARK: Transcript rendering
 
     /// Rebuilds ``items`` from the merged log and the live draft.
@@ -826,6 +856,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
     private func rebuildItems() {
         var built: [ChatItem] = []
         var toolRowByCallId: [String: Int] = [:]
+        toolArgumentsByCallId.removeAll(keepingCapacity: true)
         for seq in log.keys.sorted() {
             guard let event = log[seq] else { continue }
             switch event.type {
@@ -838,6 +869,9 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 let status = toolStatus(for: event)
                 built.append(Self.toolCallItem(event, status: status))
                 toolRowByCallId[callId] = built.count - 1
+                if !callId.isEmpty, let arguments = event.data.string("arguments"), !arguments.isEmpty {
+                    toolArgumentsByCallId[callId] = arguments
+                }
             case "tool/result":
                 let message = event.data.object("message") ?? [:]
                 let callId = message["toolCallId"]?.stringValue ?? ""
@@ -1362,7 +1396,7 @@ public final class HostStore: ObservableObject {
         }
         sessionsByHost.removeValue(forKey: host.id)
         sessionSubscriptions.removeValue(forKey: host.id)
-        chatModels = chatModels.filter { !$0.key.hasPrefix(host.id + HostStore.chatKeySeparator) }
+        dropChatModels(for: host)
         if let url = URL(string: host.id) {
             do {
                 try credentials.delete(origin: url)
@@ -1400,6 +1434,9 @@ public final class HostStore: ObservableObject {
         }
         sessionsByHost.removeValue(forKey: host.id)
         sessionSubscriptions.removeValue(forKey: host.id)
+        // A chat opened before the revoke still holds the old `HostSession`, and
+        // that object's credential is gone: drop the models so the screen rebuilds.
+        dropChatModels(for: host)
         if let index = hosts.firstIndex(where: { $0.id == host.id }) {
             hosts[index] = HostRef(kind: .manual, id: hosts[index].id, name: hosts[index].name)
         }
@@ -1462,10 +1499,13 @@ public final class HostStore: ObservableObject {
             let client = try await DeviceAuthClient.pair(link: link, label: label, keychain: credentials)
             let credential = await client.currentCredential()
             let host = upsertHost(origin: credential.origin, kind: .paired, name: nil)
-            // The old session (if any) held an outdated credential.
+            // The old session (if any) held an outdated credential. Its chat
+            // models hold a `let` reference to it, so they must go too: otherwise
+            // an open chat keeps talking through the dead token forever.
             sessionsByHost[host.id]?.disconnect()
             sessionsByHost.removeValue(forKey: host.id)
             sessionSubscriptions.removeValue(forKey: host.id)
+            dropChatModels(for: host)
             await refreshHealth(host)
             activeHost = hosts.first { $0.id == host.id } ?? host
             persist()
@@ -1519,6 +1559,14 @@ public final class HostStore: ObservableObject {
             self?.objectWillChange.send()
         }
         return created
+    }
+
+    /// Drops every chat model bound to a host, so a re-pair or a revoke cannot
+    /// leave an open chat holding the previous `HostSession`.
+    /// @param host - host whose models are stale.
+    private func dropChatModels(for host: HostRef) {
+        let prefix = host.id + HostStore.chatKeySeparator
+        chatModels = chatModels.filter { !$0.key.hasPrefix(prefix) }
     }
 
     /// The transcript model for one session (created once, then reused).
