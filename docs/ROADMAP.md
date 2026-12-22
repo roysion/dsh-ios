@@ -231,6 +231,7 @@ Older tags are recorded in Phase 4; these are the last two.
 |---|---|---|---|---|
 | `v0.1.3` | 12 | 1,478,598 B | `0c010fa7…01ef` | `releases/latest` resolves it and the asset digest matches `SHA256SUMS` |
 | `v0.1.4` | 14 | 1,561,267 B | `68fea64e…cbfd` | 76 simulator tests green on `1c1fa65` (run `51079075704`, second attempt); the packaged `Info.plist` was re-read from the *downloaded* IPA — 0.1.4, `NSAllowsLocalNetworking`, `_dships._tcp`, min iOS 16.0 — and a local `sha256sum` of that download equals the published `SHA256SUMS` and GitHub's own asset digest |
+| `v0.1.5` | 15 | 1,979,430 B | `c0ae7ba2…546e` | built + packaged on `db4c318` by the tag run `51111365734`; the downloaded IPA re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, and its `Info.plist` re-read: 0.1.5, display name **DSH-IOS**, `NSAllowsLocalNetworking`, plus `AppIcon60x60@2x.png` and a populated `CFBundleIcons` — i.e. the generated icon really shipped |
 
 `v0.1.4` took a detour worth recording, because it changes what a red build
 means. Its tag-triggered run never reached a runner: `The job was not acquired
@@ -243,3 +244,64 @@ showed "failure" with no steps. A `workflow_dispatch` build with
 their `Info.plist` re-read on this host, and the draft was then promoted to
 `v0.1.4` (`PATCH /releases/{id}`, `draft: false`, release notes attached). The
 published tag therefore points at the commit whose artifacts were verified.
+
+On the same night the *simulator* suite could not get a runner at all (five
+attempts, each cancelled after ~15 min with `The job was not acquired by Runner
+of type hosted`), while the IPA build — which compiles the whole app target —
+was picked up within a minute. That is why `v0.1.5` rests on a green **build**
+plus `swiftc -parse` over all 37 sources and the off-device Core type-check, and
+not on a green simulator run: the unit tests cover `Core/`, and this round's
+SwiftUI changes are only compiled, never executed. The run is retried in the
+background rather than being called green.
+
+## Phase 8 — Field report 3: the composer, the icon, another DSH
+
+### "After sending a message the screen freezes, taps do nothing"
+
+Three separate cliffs, all on the main thread, plus one way to get stuck for good:
+
+| Cause | Where | Fix |
+|---|---|---|
+| Every streamed chunk re-published `items`, SwiftUI re-evaluated the reply row, and the Markdown layer parsed from scratch each time: `MarkdownParser.blocks` was a **computed property** and `InlineMarkdown.attributed` rebuilt an `AttributedString` for every block — a long answer was re-parsed dozens of times a second | `MarkdownText.swift` | a bounded memo (`MarkdownMemo`) for both parse steps; the paced streaming redraw drops from 20 Hz to 10 Hz, and past 2 000 characters the live draft is drawn as plain text |
+| Each chunk also asked the `ScrollView` to re-stick to the tail | `ChatView` `.onChange(of: model.streamingText)` | non-animated tail follows are throttled to one per 80 ms |
+| A burst of frames — a reconnect replaying `$events`, a `session/follow` snapshot — was drained by `for await` **without ever suspending**, because `AsyncStream` hands back buffered elements immediately; the main actor had no chance to draw until the burst ended | both pumps in `Projection.swift` | `await Task.yield()` every 16 items |
+| `send` cleared `isSending` in a `defer`, so a prompt whose `await` never returned left the composer disabled with no way out but force-quitting the app | `HostChatModel.send` | a 30 s composer watchdog calls `abortStuckSend()`, turning a stuck send into an ordinary retryable error |
+
+### The three things asked for in the same report
+
+- **Quick model switch next to the input.** A chip above the field shows the live
+  model (the catalog's display name when it is known, the id otherwise) and opens
+  a picker grouped by provider, with the not-ready providers listed at the bottom.
+  It switches *this session* through `session/selectModel` — a different thing
+  from the client-wide default in Settings, which still exists and still applies
+  only when the Host has restored no selection.
+- **Host remark.** 备注主机名 sits in the chat overflow menu and in the session
+  screen's menu; the name is local (`HostStore.rename`, the Host never sees it),
+  and both screens read the store's copy of the host so the remark and the
+  navigation title update immediately instead of after re-navigation.
+- **App icon and name.** A generated 1024 px icon (full-bleed RGB, no alpha —
+  iOS rejects icons with transparency) of a speech bubble carrying a `>_`
+  prompt; `ASSETCATALOG_COMPILER_APPICON_NAME` is pinned in `project.yml`; the
+  home-screen name is **DSH-IOS**. `ios/tools/make-app-icon.mjs` regenerates it
+  with the standard library only, so the icon is reproducible rather than a
+  mystery binary.
+
+### Installing the plugin on another DSH
+
+Measured against this DSH version's sources: **there is no bundle auto-update.**
+Nothing re-resolves an installed bundle at profile start, at DSH upgrade, or in
+the background — a profile keeps its pnpm lockfile until the user acts, and the
+agent tool has no `update_bundle` action.
+
+| Form | Install | How a newer version arrives |
+|---|---|---|
+| tarball (attached to the `plugin-v0.2.0` release) | `dsh plugin --profile web add <tgz or URL>` | install the newer tarball |
+| pinned git commit | `dsh plugin --profile web add "git+https://github.com/roysion/dsh-ios.git#<sha>&path:/plugin"` | install the newer commit (or a plugin-market entry pinning it) |
+| local checkout | `dsh plugin --profile web add /abs/path/to/dsh-ios/plugin` | `git pull`, restart the profile |
+| npm registry (not published yet) | `dsh plugin --profile web add dsh-ios-access@^0.2.0` | Web GUI → Plugins → Versions → **Update**, the only one-click path |
+
+A CLI install into a running profile needs a profile restart afterwards; an
+install made from the Web GUI's Plugins page applies immediately. `pnpm` must be
+on the host's `PATH`, and `engines.dsh: ^0.3.0-rc.2` is checked before install.
+`tools/make-plugin-tgz.py` builds the tarball with nothing but the standard
+library (this host has no npm), and `docs/PLUGIN-INSTALL.md` is the long form.
