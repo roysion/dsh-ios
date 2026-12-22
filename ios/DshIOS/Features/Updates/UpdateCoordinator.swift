@@ -48,6 +48,9 @@ final class UpdateCoordinator: ObservableObject {
     @Published private(set) var didCheckOnLaunch = false
 
     private var subscriptions: Set<AnyCancellable> = []
+    /// The release the banner was last shown for, so a dismissal only hides that
+    /// one version and a newer tag re-opens the card.
+    private var lastOfferedVersion: String?
 
     init(checker: UpdateChecker? = nil, downloader: IPADownloader? = nil) {
         self.checker = checker ?? UpdateChecker()
@@ -64,7 +67,15 @@ final class UpdateCoordinator: ObservableObject {
         checker.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor in
-                    self?.objectWillChange.send()
+                    guard let self else { return }
+                    // A different release on offer must be visible again even if
+                    // the user dismissed the previous one.
+                    let offered = self.checker.availableRelease?.versionText
+                    if offered != self.lastOfferedVersion {
+                        self.lastOfferedVersion = offered
+                        if offered != nil { self.bannerDismissed = false }
+                    }
+                    self.objectWillChange.send()
                 }
             }
             .store(in: &subscriptions)
@@ -123,6 +134,15 @@ final class UpdateCoordinator: ObservableObject {
     func checkOnLaunch() {
         guard !didCheckOnLaunch else { return }
         didCheckOnLaunch = true
+        Task { await checker.check(force: false) }
+    }
+
+    /// Called whenever the app comes back to the foreground.
+    ///
+    /// A launch-only check means a release published while the app sits in the
+    /// background is never offered until the next cold start; the checker's own
+    /// 30-minute throttle still decides whether a request actually goes out.
+    func checkOnForeground() {
         Task { await checker.check(force: false) }
     }
 

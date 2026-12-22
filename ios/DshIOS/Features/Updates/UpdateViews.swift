@@ -650,19 +650,23 @@ struct UpdateFlowModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .overlay(alignment: .bottom) {
+            // A floating card near the top: the bottom of the screen belongs to
+            // the tab bar and the keyboard, and a card there was easy to miss
+            // (or to have hidden behind them).
+            .overlay(alignment: .top) {
                 if coordinator.isBannerVisible {
                     bannerLayer
                         .padding(.horizontal, DshSpacing.l)
-                        .padding(.bottom, DshSpacing.s)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .padding(.top, DshSpacing.s)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .zIndex(1)
                 }
             }
             .animation(
                 .easeInOut(duration: DshMotion.duration(DshMotion.standard, reduceMotion: reduceMotion)),
                 value: coordinator.bannerKind
             )
-            .sheet(item: $coordinator.shareItem) { item in
+            .sheet(item: $coordinator.shareItem, onDismiss: { coordinator.shareItem = nil }) { item in
                 ShareSheet(activityItems: [item.url])
             }
             .alert("更新失败", isPresented: alertBinding) {

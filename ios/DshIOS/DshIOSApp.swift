@@ -113,7 +113,7 @@ struct RootView: View {
         .environmentObject(store)
         .environmentObject(router)
         .tint(DshColor.accent)
-        .sheet(item: $router.pairing) { invitation in
+        .sheet(item: $router.pairing, onDismiss: { router.pairing = nil }) { invitation in
             PairingView(
                 store: store,
                 initialLink: invitation.link,
@@ -137,6 +137,9 @@ struct RootView: View {
             // surfaced through each host's status, not as a modal.
             guard phase == .active else { return }
             Task { await store.refreshAll() }
+            // A release may have been published while the app sat in the
+            // background; the update card is checked again (throttled).
+            Task { await UpdateCoordinator.shared.checkOnForeground() }
         }
         .task {
             guard !didRequestInitialRefresh else { return }
