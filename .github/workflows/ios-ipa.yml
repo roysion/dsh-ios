@@ -193,6 +193,14 @@ jobs:
           done
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$PLIST" \
             | grep -qx dshios || { echo "::error::the dshios URL scheme is missing"; exit 1; }
+          # A private LAN address may listen in plaintext, which ATS only allows
+          # with this key. Without it the phone cannot reach a certificate-less
+          # NAS at all, so the release must prove the key shipped.
+          localnet=$(/usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity:NSAllowsLocalNetworking' "$PLIST" 2>/dev/null || echo missing)
+          if [ "$localnet" != "true" ]; then
+            echo "::error::NSAppTransportSecurity:NSAllowsLocalNetworking is '$localnet'; a plaintext LAN listener would be blocked by ATS"
+            exit 1
+          fi
           echo "OK: Info.plist contract holds."
 
       - name: Package unsigned IPA
