@@ -73,7 +73,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 
     private func configurePopover(for controller: UIActivityViewController) {
         guard let popover = controller.popoverPresentationController else { return }
-        let view = controller.view
+        guard let view = controller.view else { return }
         popover.sourceView = view
         popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 0, height: 0)
         popover.permittedArrowDirections = []

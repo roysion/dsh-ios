@@ -225,6 +225,24 @@ public extension JSONValue {
     func array(_ key: String) -> [JSONValue]? { self[key]?.arrayValue }
 }
 
+// MARK: - Member tables
+
+/// The same conveniences when the JSON object has already been unwrapped into a
+/// plain member table, which is what most call sites hold after `objectValue`.
+public extension Dictionary where Key == String, Value == JSONValue {
+    /// Every member sorted by key, for stable iteration.
+    var sortedMembers: [(key: String, value: JSONValue)] { sorted { $0.key < $1.key } }
+
+    /// Epoch-millisecond member decoded as a `Date`.
+    func date(_ key: String) -> Date? {
+        guard let milliseconds = self[key]?.doubleValue else { return nil }
+        return Date(timeIntervalSince1970: milliseconds / 1000)
+    }
+
+    /// String member, or `nil`.
+    func string(_ key: String) -> String? { self[key]?.stringValue }
+}
+
 // MARK: - Codable
 
 extension JSONValue: Codable {

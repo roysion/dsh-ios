@@ -49,9 +49,9 @@ final class UpdateCoordinator: ObservableObject {
 
     private var subscriptions: Set<AnyCancellable> = []
 
-    init(checker: UpdateChecker = UpdateChecker(), downloader: IPADownloader = IPADownloader()) {
-        self.checker = checker
-        self.downloader = downloader
+    init(checker: UpdateChecker? = nil, downloader: IPADownloader? = nil) {
+        self.checker = checker ?? UpdateChecker()
+        self.downloader = downloader ?? IPADownloader()
         observe()
     }
 
