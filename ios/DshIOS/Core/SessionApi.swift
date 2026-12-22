@@ -78,7 +78,8 @@ public struct SessionSummary: Identifiable, Codable, Equatable, Hashable, Sendab
         var decodedTitle = try? container.decodeIfPresent(String.self, forKey: .title)
         if decodedTitle == nil,
            let projections = try? container.decodeIfPresent(JSONValue.self, forKey: .projections),
-           let nested = projections.string("title") {
+           // `SessionProjectionHints` nests the map: {kind, asOfSeq, values:{title:…}}.
+           let nested = projections.object("values")?.string("title") ?? projections.string("title") {
             decodedTitle = nested
         }
         title = decodedTitle
@@ -290,23 +291,36 @@ public struct ConfigurableProvider: Identifiable, Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id
         case route
+        case provider
         case name
+        case displayName
+        case settingsNs
+        case settingsPath
         case configured
         case registered
+        case declared
     }
 
+    /// `LlmConfigurableProvider` is `{provider, displayName, settingsNs, settingsPath, declared?}`;
+    /// a registered/configured route may also arrive in the local shape.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let decodedId: String
-        if let route = try? container.decodeIfPresent(String.self, forKey: .id), !route.isEmpty {
-            decodedId = route
-        } else {
-            decodedId = (try? container.decodeIfPresent(String.self, forKey: .route)) ?? ""
-        }
+        let decodedId = (try? container.decodeIfPresent(String.self, forKey: .provider))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .id))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .route))
+            ?? ""
         id = decodedId
-        name = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? decodedId
+        name = (try? container.decodeIfPresent(String.self, forKey: .displayName))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .name))
+            ?? decodedId
         configured = (try? container.decodeIfPresent(Bool.self, forKey: .configured)) ?? false
-        registered = (try? container.decodeIfPresent(Bool.self, forKey: .registered)) ?? false
+        if let declared = try? container.decodeIfPresent(Bool.self, forKey: .registered) {
+            registered = declared
+        } else if let declared = try? container.decodeIfPresent(Bool.self, forKey: .declared) {
+            registered = declared
+        } else {
+            registered = false
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -424,11 +438,13 @@ public struct UploadReceipt: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        receiptId = (try? container.decode(String.self, forKey: .receiptId)) ?? ""
+        receiptId = (try? container.decode(String.self, forKey: .receiptId))
+            ?? (try? container.decode(JSONValue.self, forKey: .file))?.string("attachmentId")
+            ?? ""
         let file: JSONValue? = (try? container.decodeIfPresent(JSONValue.self, forKey: .file)) ?? nil
         name = file?.string("name")
         mediaType = file?.string("mediaType")
-        byteCount = file?.int("size") ?? file?.int("byteCount")
+        byteCount = file?.int("bytes") ?? file?.int("size") ?? file?.int("byteCount")
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -601,6 +617,13 @@ public final class SessionApi: @unchecked Sendable {
     public static let sessionUpdateQueue = "session/updateQueue"
     public static let sessionAttachment = "session/attachment"
     public static let sessionFollow = "session/follow"
+
+    /// `SessionAddress` is a tagged union on the wire, not a bare id.
+    /// - Parameter sessionId: session to address.
+    /// - Returns: the `{kind:"session", sessionId}` object every endpoint expects.
+    static func sessionAddress(_ sessionId: String) -> JSONValue {
+        .object(["kind": .string("session"), "sessionId": .string(sessionId)])
+    }
     public static let sessionArchive = "workspace/archiveSession"
     public static let modelsCatalog = "models/catalog"
     public static let llmListProviders = "llm/listProviders"
@@ -784,7 +807,7 @@ public final class SessionApi: @unchecked Sendable {
         maxMessages: Int? = nil
     ) async throws -> SessionPage {
         let request = JSONValue.object(compact: [
-            ("address", .string(sessionId)),
+            ("address", SessionApi.sessionAddress(sessionId)),
             ("throughSeq", .number(Double(throughSeq))),
             ("beforeSeq", beforeSeq.map { JSONValue.number(Double($0)) }),
             ("maxMessages", maxMessages.map { JSONValue.number(Double($0)) }),
@@ -848,7 +871,7 @@ public final class SessionApi: @unchecked Sendable {
         let value = try await call(SessionApi.sessionAttachment, [
             "request": .object([
                 "sessionId": .string(sessionId),
-                "attachmentId": .string(attachmentId),
+                "attachment": .object(["attachmentId": .string(attachmentId)]),
             ]),
         ])
         guard let encoded = value.string("data"), !encoded.isEmpty else {
@@ -944,9 +967,12 @@ public final class SessionApi: @unchecked Sendable {
                     query: [
                         URLQueryItem(name: "sessionId", value: sessionId),
                         URLQueryItem(name: "name", value: name),
-                    ],
+                        // The Host reads the declared type from the query and
+                        // requires an opaque body type on this route.
+                        URLQueryItem(name: "mediaType", value: mediaType),
+                    ].filter { $0.value?.isEmpty == false },
                     body: data,
-                    contentType: mediaType ?? "application/octet-stream",
+                    contentType: "application/octet-stream",
                     timeout: timeout)
                 let receipt = try value.decode(as: UploadReceipt.self)
                 guard !receipt.receiptId.isEmpty else {

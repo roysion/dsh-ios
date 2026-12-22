@@ -78,72 +78,69 @@ body `{ "token", "label", "platform":"ios", "clientVersion" }`
 
 ---
 
-## 4. 单次调用信封（App ⇄ DSH，经代理）
+## 4. 单次调用（unary）—— 只走 HTTP
 
-请求：
-```json
-{ "type":"client-request", "rpcId":"<uuid>", "method":"session/list", "payload":{ "args": { } } }
+**实测结论：unary 方法不能用 mux 打开**（会得到 `gateway/signature-invalid: unary Remote methods cannot be opened through the stream carrier`）。mux 只承载流。
+
 ```
-响应（HTTP 恒 200）：
-```json
-{ "type":"server-response", "rpcId":"<uuid>", "result":{ "ok":true, "value": <any> } }
-{ "type":"server-response", "rpcId":"<uuid>", "result":{ "ok":false, "error":{ "code":"…", "message":"…" } } }
+POST /api/<namespace>/<method>
+{ "type":"client-request", "rpcId":"<uuid>", "method":"<ns>/<method>", "payload": { "args": { … } } }
 ```
-v1 必须实现的命名空间/方法：
-`session/{list,create,prompt,cancel,follow,selectModel,rename,page,attachment,updateQueue}`、
-`models/catalog`、`llm/{listProviders,listConfigurableProviders}`、`settings/describe`、
-`workspaceFiles/{list,read}`、`fileUploads/upload`、`session/uploadFileBinary`（HTTP POST）、
-`pluginManager/listBundles`（只读）、`$events/result`（§5.3）。
-能力缺失要**显式**处理：`404`、`gateway/invocation-unavailable{endpoint}`、`METHOD_NOT_ALLOWED{remote:true}`。
-
-prompt 参数（v1）：
+响应（HTTP 200）：
 ```json
-{ "requestId":"<uuid>", "sessionId":"…", "mode":"queue|steer",
-  "content":[{"type":"text","text":"…"},{"type":"image","mediaType":"image/jpeg","data":"<base64>"},
-             {"type":"file","receiptId":"…"}],
-  "clientTimeZone":"Asia/Shanghai" }
+{ "type":"server-response", "rpcId":"<uuid>", "result": { "ok": true, "value": <value> } }
+{ "type":"server-response", "rpcId":"<uuid>", "result": { "ok": false, "error": { "code":"…", "message":"…", "details": { … } } } }
 ```
-→ 返回 `requestId`；同 id 重发幂等。中断用 `session/cancel`。
 
----
+- **`args` 必须逐字匹配该方法的描述符**，否则 `result.ok=false` + `gateway/arguments-invalid`（`details.endpoint` 指出端点）。
+  例：`session/list` → `{"_request":{}}`；`models/catalog`、`settings/describe`、`llm/listProviders` → `{}`；
+  其余 `session/*` → `{"request":{…}}`。方法签名在 DSH 安装目录 `packages/api/*/lib/typert.remote-client.d.ts`。
+- **未知方法/路径 → HTTP 404**（不是 ok:false 信封）。客户端据此判定 `endpoint_unavailable`。
+- `session/page` 与 `session/follow` 的 `address` 是标签联合：`{"kind":"session","sessionId":"…"}`，不是裸字符串。
+- `session/uploadFileBinary`：`Content-Type: application/octet-stream`，`mediaType` 走 query。
 
-## 5. 流协议（WS `/api/remote.mux`）
+实测返回形状：
+- `session/list` → `{"items":[{sessionId, updatedAt(ms), agentAvailable, formatStatus, running, blank, parentSessionId…}]}`，标题在 `projections.values.title`。
+- `models/catalog` → `{"default":{provider,model,reasoningEffort}, "routableProviders":[…], "groups":…, "failures":…}`。
 
-### 5.1 mux 帧
+`$events/result` 也是 unary：
 ```json
-{"type":"open","streamId":"s1","method":"session/follow","payload":{"args":{…}}}
-{"type":"item","streamId":"s1","item":{…}}
-{"type":"end","streamId":"s1"}
-{"type":"cancel","streamId":"s1"}
+{"args": { "clientId":"<当前代>", "eventId":"e1",
+           "outcome": {"kind":"next"} | {"kind":"result","value":…} |
+                      {"kind":"rejected","error":{"name","message","code"?}} }}
 ```
-（双向同构；以实际 DSH 帧字段为准，实现时对照 dsh-Go `packages/dsh_client/lib/src/mux.dart:1-20`。）
 
-### 5.2 `$events` 逻辑流
-每条连接**换代**后必须重开 `$events`；首个 item：
+## 5. 流 —— 只走 `WS /api/remote.mux`
+
+客户端 → 宿主：
 ```json
-{"type":"ready","clientId":"<cid>","host":{"home":"…"}}
+{"type":"open","streamId":"s","endpoint":"<ns>/<method>","payload":{"args":{…}}}
+{"type":"item","streamId":"s","value":…}
+{"type":"end","streamId":"s"}
+{"type":"cancel","streamId":"s"}
 ```
-之后三类 item：
+宿主 → 客户端：
 ```json
-{"type":"emit","event":{"type":"api-session/added|removed|status|activity|error", …}}
-{"type":"waterfall","event":{"type":"approval/request","eventId":"e1","agentId":"a1", …}}
-{"type":"waterfall","event":{"type":"user-questions/request","eventId":"e2","agentId":"a1", …}}
-{"type":"cancel","eventId":"e1"}
+{"type":"item","streamId":"s","value":…}
+{"type":"end","streamId":"s"}
+{"type":"error","streamId":"s","error":{"code","message","details":{}}}
 ```
-**跨 socket 不重放**；未决 waterfall 会用**同一 `eventId`** 重投；每个逻辑流换代后重开，follow 流重新给 `snapshot`。
+注意字段名是 **`endpoint`**（不是 `method`），载荷在 **`payload`**，下行内容在 **`value`**（不是 `item`）。
 
-### 5.3 审批/提问作答
-单次调用 `$events/result`，参数必须带**当前代** `clientId`：
+### `$events`
+`open` 的 `payload` 为 `{"args":{}}`，`endpoint` 为 `$events`。首个 `item.value`：
 ```json
-{ "clientId":"<cid>", "eventId":"e1",
-  "result": {"kind":"result","value": …} | {"kind":"next"} | {"kind":"rejected","error":"…"} }
+{"type":"ready","clientId":"<cid>","host":{"home":"/…"}}
 ```
-已结算也返回 ok；收到 "identifies no active event stream" 时重试 2 次。任一客户端作答都会广播 `cancel`，另一端的卡片必须消失。
-
-### 5.4 重连
-退避 0.5/1/2/4/8/10 s + 50–100% 抖动；`ready` 15 s 超时；断线期间不重放任何调用；`clientId` 每代刷新。
-
----
+后续 `value`：
+```json
+{"type":"emit","event":"<事件名>","args":[…]}          // event 是字符串 + args 数组
+{"type":"waterfall","event":"…","eventId":"…","agentId":"…","request":{…}}
+{"type":"cancel","eventId":"…"}
+```
+- 每条连接换代后重开 `$events`；**不跨 socket 重放**；未决 waterfall 用同一 `eventId` 重投。
+- 作答走 §4 的 unary `$events/result`（键是 `outcome`），带**当前代** `clientId`；已结算也返回 ok，收到 "identifies no active event stream" 重试 2 次。
+- 任一客户端作答都会广播 `cancel`，其它端的卡片必须消失。
 
 ## 6. Swift 侧冻结接口（`ios/DshIOS/Core/`）
 

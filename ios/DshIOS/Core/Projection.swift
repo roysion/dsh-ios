@@ -610,7 +610,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                     continue
                 }
                 let args: [String: JSONValue] = ["request": .object([
-                    "address": .string(target),
+                    "address": SessionApi.sessionAddress(target),
                     "assistantStream": .bool(true),
                 ])]
                 let stream = session.openStream(method: SessionApi.sessionFollow, args: args)
