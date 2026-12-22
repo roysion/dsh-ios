@@ -1,51 +1,79 @@
-# Roadmap
+# Roadmap and verification ledger
 
-Phased delivery plan. Each phase has a checkbox list; check items off as they land.
-The frozen interface contract in `docs/CONTRACT.md` does not change mid-phase
-without an explicit amendment.
+Each item states what was checked and how. "Verified" means it was observed on a
+real DSH instance or in CI, not merely written.
 
-## Phase 0 - Foundations (scaffolding, CI, docs)
+## Phase 0 — Foundations
 
-- [x] Repository layout: `plugin/`, `ios/`, `docs/`, `.github/workflows/`.
-- [x] `docs/CONTRACT.md` frozen (provided).
-- [x] XcodeGen spec `ios/project.yml` (target `DshIOS`, test target `DshIOSTests`).
-- [x] `ios-ipa.yml` workflow: unsigned device build, IPA packaging, SHA256, release on `v*` tag.
-- [x] `plugin-ci.yml` workflow: Node 22/24 matrix, `node --test`, syntax/packaging checks.
-- [x] `plugin-publish.yml` workflow: manual npm publish with dry-run input.
-- [x] `docs/INSTALL.md` (self-signing routes + free Apple ID limits).
-- [x] `docs/ARCHITECTURE.md` (three pieces, auth path, coexistence, no-cap design).
-- [x] `README.md`, `LICENSE` (MIT), `THIRD_PARTY_NOTICES.md`, `.gitignore`, `.gitattributes`.
+- [x] Repository layout `plugin/`, `ios/`, `docs/`, `.github/workflows/`.
+- [x] `docs/CONTRACT.md` frozen, then amended with the measured wire format (see Phase 5).
+- [x] XcodeGen spec `ios/project.yml`; the committed `Info.plist` stays authoritative.
+- [x] `ios-ipa.yml`: unsigned device build → IPA → SHA256 → release on `v*`, plus version derivation from the tag and an `Info.plist` contract assertion.
+- [x] `plugin-ci.yml`: Node 22/24 matrix, `node --test`, syntax/packaging checks.
+- [x] `plugin-publish.yml`: manual npm publish with a dry-run input (needs an `NPM_TOKEN` secret).
+- [x] `docs/INSTALL.md`, `docs/ARCHITECTURE.md`, `docs/NETWORKING.md`, `docs/COEXISTENCE.md`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`.
 
-## Phase 1 - Plugin access layer (`plugin/`)
+## Phase 1 — Plugin access layer
 
-- [ ] Listener on `127.0.0.1:3445`, loopback-only by default, LAN mode binds a specific address.
-- [ ] Admin route `/api/ios-access`: pairing open, device list, revoke, reset, health.
-- [ ] QR pairing with one-time token; sha256-only storage of device and pairing tokens.
-- [ ] Per-device JSON files under `<dshHome>/ios-access/devices/`; `maxDevices: null`, no boot-time count check.
-- [ ] Authenticated reverse proxy to DSH `/api` and `/api/remote.mux`; owner-cookie swap via DSH `/connect`.
-- [ ] WebSocket upgrade allowlist: only `/api/remote.mux`.
-- [ ] Unit tests under `plugin/test/` (`node --test`).
+- [x] Listener on `127.0.0.1:3445`; three reachability profiles (LAN, Tailscale/ZeroTier overlay, reverse proxy) with `0.0.0.0`/`::`/`*` refused.
+- [x] Admin routes `/api/ios-access/{pairing/open,devices,devices/revoke,devices/reset,health,network,network/select}`.
+- [x] QR pairing: one-shot 32-byte token, sha256-only storage, 120 s window, 8 attempts/min/source.
+- [x] One JSON file per device under `<dshHome>/ios-access/devices/`; `maxDevices: null`; no boot-time count check.
+- [x] Authenticated reverse proxy to DSH `/api` and `/api/remote.mux`; owner cookie from `/connect`, with a single replay of a buffered body when the cookie was revoked underneath.
+- [x] WebSocket allowlist: only `/api/remote.mux` upgrades.
+- [x] `node --test`: 100 tests across 9 files.
 
-## Phase 2 - iOS core transport (`ios/DshIOS/Core`)
+## Phase 2 — iOS core transport
 
-- [ ] `RpcTransport` implementing single-call RPC and the multiplexed event stream.
-- [ ] `JSONValue` custom Codable enum (no `Any`).
-- [ ] Pairing store in Keychain (`dev.dshios.host.<origin>`); 401 triggers one silent renew.
-- [ ] `DshIOS/Core` free of SwiftUI imports; errors funneled through `DshError`.
+- [x] `JSONValue`, `Envelope`, `HttpCarrier`, `MuxSocket`, `EventsStream`, `HostSession`, `SessionApi`, `Projection`, `DeviceAuth`.
+- [x] Keychain pairing store per host origin; one silent renew on 401.
+- [x] `Core` free of SwiftUI imports; every failure funnels through `DshError`.
+- [x] Protocol corrected to the measured wire format: unary calls over HTTP, streams over the mux with `endpoint`, descriptor-exact `args`, `$events` ready inside `item.value`, `outcome` for waterfall answers.
 
-## Phase 3 - SwiftUI client (`ios/DshIOS/Features`)
+## Phase 3 — SwiftUI client
 
-- [ ] Pairing screen (scan QR / open `dshios://pair` URL).
-- [ ] Session list and chat view driven only by `ChatModel` / `HostStore`.
-- [ ] Approval and agent-question cards with in-place answer and cross-socket cancel.
-- [ ] Reconnect with backoff + jitter; `$events` reopened each generation.
-- [ ] Unit tests under `ios/DshIOSTests/` for view models and transport decoding.
+- [x] Pairing (QR scan, `dshios://` deep link, manual origin), unlimited host list.
+- [x] Session list; streaming chat driven only by `HostStore`/`HostChatModel`.
+- [x] Approval and question cards answered in place, removed when another client answers.
+- [x] Reconnect with 0.5/1/2/4/8/10 s backoff and 50–100 % jitter; `$events` reopened per generation.
+- [x] In-app update: GitHub release check, progress download, SHA256 verification, automatic share sheet, Files fallback.
+- [x] Settings: connection, identity, models, appearance, diagnostics, update, about.
+- [x] `ios/DshIOSTests/` (7 files) — written, **not executed** (no Swift toolchain on the build host).
 
-## Phase 4 - Hardening and release
+## Phase 4 — Hardening and release
 
-- [ ] Rate limiting (8 pairing attempts/min/source) verified.
-- [ ] Body/timeout/WS-frame limits on the proxy verified.
-- [ ] `GET /api/ios-access/devices` returns honest, untruncated counts.
-- [ ] Documentation pass: limits, troubleshooting, and the enterprise-cert warning reviewed.
-- [ ] First tagged release `v0.1.0` producing a signed-checksum IPA on GitHub Releases.
-- [ ] Plugin published to the npm registry; `install_bundle dsh-ios-access` verified end to end.
+- [x] Pairing rate limit verified live (the probe waits out `429 RATE_LIMITED`).
+- [x] Body/timeout/WS-frame limits unit-tested; body replay limited to 16 MiB.
+- [x] `GET /api/ios-access/devices` returns honest, untruncated counts (verified at 8 devices).
+- [x] Docs pass: limits, troubleshooting, enterprise-cert warning.
+- [x] `v0.1.0` released: `DshIOS-unsigned.ipa` (1,813,327 bytes) + `SHA256SUMS`, CI asserting "unsigned" and the `Info.plist` contract.
+- [ ] Plugin published to npm (`plugin-publish.yml` needs an `NPM_TOKEN`).
+
+## Phase 5 — Verification ledger
+
+Measured with `tools/probe-client.mjs` against a real DSH instance
+(scratch `DSH_HOME`, plugin on its own port and ledger):
+
+| Check | Result |
+|---|---|
+| `GET /connect?token=…&interactions=answer` | 302 + owner Cookie |
+| `POST /api/ios-access/pairing/open` | one-shot token, inline QR SVG, `dshios://` pair URL |
+| `POST /ios/auth/pair` × 8 | all accepted; **no device cap** |
+| `GET /api/ios-access/devices` | `count` matches the ledger; no token digests exposed |
+| `POST /api/session/list` through the proxy | `200`, `result.ok`, `value.items[…]` |
+| `POST /api/models/catalog` through the proxy | `200`, keys `default, routableProviders, groups, failures` |
+| Unknown method | HTTP `404` (not an `ok:false` envelope) |
+| `WS /api/remote.mux` + `$events` | first item `value` = `{type:"ready",clientId,host}` |
+| `POST /api/ios-access/devices/revoke` | `200`; the revoked device then gets `401` |
+| Three plugins in one profile (`dsh-mobile`, `dsh-go-bridge`, `ios-access`) | all routes registered, no duplicate-path/parse/port error — `docs/COEXISTENCE.md` |
+
+Not yet verified, and why:
+
+- **Anything on a real iPhone.** The client compiles in CI but has never been
+  launched on a device; the message/approval round trip is the first thing to
+  exercise after installing.
+- **The in-app update flow end to end.** It needs a second, newer release to
+  react to; the download path is unexercised until then.
+- **`session/follow` transcript assembly.** Needs a live model turn.
+- **mDNS discovery, Windows/Docker/DSM/fnOS networking.** No such hardware here;
+  see `docs/NETWORKING.md` for the assumptions.
