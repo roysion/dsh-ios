@@ -625,6 +625,11 @@ public final class SessionApi: @unchecked Sendable {
         .object(["kind": .string("session"), "sessionId": .string(sessionId)])
     }
     public static let sessionArchive = "workspace/archiveSession"
+    /// Streamed workspace registry: the grouping the session list uses.
+    public static let workspaceFollow = "workspace/follow"
+    public static let workspacePinSession = "workspace/pinSession"
+    public static let workspaceUnpinSession = "workspace/unpinSession"
+    public static let workspaceUnarchiveSession = "workspace/unarchiveSession"
     public static let modelsCatalog = "models/catalog"
     public static let llmListProviders = "llm/listProviders"
     public static let llmListConfigurableProviders = "llm/listConfigurableProviders"
@@ -888,11 +893,51 @@ public final class SessionApi: @unchecked Sendable {
     /// rc.2 has no delete call, so the UI's "delete" archives (CONTRACT has no
     /// delete endpoint either).
     @discardableResult
-    public func archiveSession(_ sessionId: String) async throws -> [String] {
+    /// `workspace/archiveSession`.
+    ///
+    /// A session with running work is refused (`workspace/session-active`) unless
+    /// the caller also asks to stop it, which is what the confirmation sheet
+    /// offers when the row says it is running.
+    /// @param sessionId - session to archive.
+    /// @param stopActivity - stop the turn/subagents/jobs first, instead of failing.
+    /// @returns the registry's archive set afterwards.
+    public func archiveSession(_ sessionId: String, stopActivity: Bool = false) async throws -> [String] {
+        var request: [String: JSONValue] = ["sessionId": .string(sessionId)]
+        if stopActivity { request["stopActivity"] = .bool(true) }
         let value = try await call(SessionApi.sessionArchive, [
+            "request": .object(request),
+        ])
+        return value.array("archivedSessionIds")?.compactMap { $0.stringValue } ?? []
+    }
+
+    /// `workspace/unarchiveSession`.
+    /// @param sessionId - session to restore.
+    /// @returns the registry's archive set afterwards.
+    public func unarchiveSession(_ sessionId: String) async throws -> [String] {
+        let value = try await call(SessionApi.workspaceUnarchiveSession, [
             "request": .object(["sessionId": .string(sessionId)]),
         ])
         return value.array("archivedSessionIds")?.compactMap { $0.stringValue } ?? []
+    }
+
+    /// `workspace/pinSession`: a pinned session leads its section.
+    /// @param sessionId - session to pin.
+    /// @returns the registry's pin set afterwards, most recently pinned first.
+    public func pinSession(_ sessionId: String) async throws -> [String] {
+        let value = try await call(SessionApi.workspacePinSession, [
+            "request": .object(["sessionId": .string(sessionId)]),
+        ])
+        return value.array("pinnedSessionIds")?.compactMap { $0.stringValue } ?? []
+    }
+
+    /// `workspace/unpinSession`.
+    /// @param sessionId - session to unpin.
+    /// @returns the registry's pin set afterwards.
+    public func unpinSession(_ sessionId: String) async throws -> [String] {
+        let value = try await call(SessionApi.workspaceUnpinSession, [
+            "request": .object(["sessionId": .string(sessionId)]),
+        ])
+        return value.array("pinnedSessionIds")?.compactMap { $0.stringValue } ?? []
     }
 
     // MARK: Catalog and settings

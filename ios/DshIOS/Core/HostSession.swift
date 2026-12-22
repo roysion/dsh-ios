@@ -46,6 +46,9 @@ public final class HostSession: ObservableObject, Identifiable {
 
     @Published public private(set) var state: HostConnectionState
     @Published public private(set) var sessions: [SessionSummary]
+    /// The workspace registry of the current generation: the grouping the
+    /// session list shows, plus its pin and archive sets.
+    @Published public private(set) var workspace = WorkspaceSnapshot()
     @Published public private(set) var lastError: DshError?
     /// Monotonic connection generation counter; `0` before the first ready.
     @Published public private(set) var generation: Int
@@ -62,6 +65,7 @@ public final class HostSession: ObservableObject, Identifiable {
     private var supervisor: Task<Void, Never>?
     private var lossWaiters: [CheckedContinuation<Void, Never>] = []
     private var eventObservation: Task<Void, Never>?
+    private var workspacePump: Task<Void, Never>?
     private let transportAdapter: HostTransport
 
     /// Whether this host holds a device token that can open a connection.
@@ -143,6 +147,8 @@ public final class HostSession: ObservableObject, Identifiable {
         supervisor = nil
         eventObservation?.cancel()
         eventObservation = nil
+        workspacePump?.cancel()
+        workspacePump = nil
         resumeLossWaiters()
         state = .idle
     }
@@ -308,6 +314,48 @@ public final class HostSession: ObservableObject, Identifiable {
 
     // MARK: `$events` forwarding
 
+    /// Opens `workspace/follow` for the current generation.
+    ///
+    /// The Host answers with one `baseline` and then increments; the snapshot is
+    /// rebuilt from scratch on every generation, so a stale grouping can never
+    /// outlive its connection.
+    private func startWorkspaceStream() {
+        workspacePump?.cancel()
+        workspacePump = nil
+        workspace = WorkspaceSnapshot()
+        let stream = mux.openStream(method: SessionApi.workspaceFollow, args: [:])
+        workspacePump = Task { [weak self] in
+            var snapshot = WorkspaceSnapshot()
+            do {
+                for try await item in stream {
+                    guard let self else { return }
+                    if snapshot.apply(item) {
+                        self.workspace = snapshot
+                    }
+                    if Task.isCancelled { return }
+                }
+            } catch {
+                // A lost socket is the supervisor's business; the next `ready`
+                // reopens the stream with a fresh baseline.
+            }
+        }
+    }
+
+    /// Reopens the workspace stream on the current socket.
+    ///
+    /// Only needed when the incremental stream was missed (for example after an
+    /// archive performed while the stream was down); the normal path is the
+    /// increment the Host pushes.
+    public func refreshWorkspace() async {
+        guard state == .connected else { return }
+        startWorkspaceStream()
+        // Give the baseline a moment to arrive so a caller's `await` is not a
+        // no-op that renders an empty grouping.
+        for _ in 0..<20 where workspace.isEmpty {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     private func startObservingEvents() {
         guard eventObservation == nil else { return }
         let stream = eventsStream.events
@@ -325,6 +373,9 @@ public final class HostSession: ObservableObject, Identifiable {
         case .ready:
             state = .connected
             lastSeen = Date()
+            // A stream never survives a generation: the workspace registry is
+            // reopened here so the list can group from the new baseline.
+            startWorkspaceStream()
         case .emit(let value):
             applyEmit(value)
         case .lost(let error):
@@ -419,10 +470,12 @@ public final class HostSession: ObservableObject, Identifiable {
     }
 
     /// `session/create`; the new session is inserted into ``sessions``.
-    public func createSession() async throws -> SessionSummary {
+    /// @param workspaceId - workspace the session joins, or nil for the Host default.
+    /// @returns the created session.
+    public func createSession(in workspaceId: String? = nil) async throws -> SessionSummary {
         await connectIfNeeded()
         do {
-            let created = try await api.createSession()
+            let created = try await api.createSession(workspaceId: workspaceId)
             upsert(created)
             return created
         } catch {
@@ -447,10 +500,49 @@ public final class HostSession: ObservableObject, Identifiable {
     }
 
     /// Archives the session on the Host (rc.2 has no delete endpoint).
-    public func archiveSession(_ sessionId: String) async throws {
+    /// @param sessionId - session to archive.
+    /// @param stopActivity - stop a running turn/subagents first, instead of
+    ///   letting the Host refuse the archive with `workspace/session-active`.
+    public func archiveSession(_ sessionId: String, stopActivity: Bool = false) async throws {
         do {
-            _ = try await api.archiveSession(sessionId)
+            let archived = try await api.archiveSession(sessionId, stopActivity: stopActivity)
+            workspace.applyArchived(archived)
+            workspace.setArchived(sessionId, true)
             markArchived(sessionId)
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            throw failure
+        }
+    }
+
+    /// `workspace/unarchiveSession`: restore a session to its section.
+    /// @param sessionId - session to restore.
+    public func unarchiveSession(_ sessionId: String) async throws {
+        do {
+            let archived = try await api.unarchiveSession(sessionId)
+            workspace.applyArchived(archived)
+            workspace.setArchived(sessionId, false)
+            if let index = sessions.firstIndex(where: { $0.id == sessionId }) {
+                sessions[index].archived = false
+            }
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            throw failure
+        }
+    }
+
+    /// Pin or unpin a session; a pinned session leads its section.
+    /// @param sessionId - session identity.
+    /// @param pinned - the wanted state.
+    public func setPinned(_ sessionId: String, pinned: Bool) async throws {
+        do {
+            let ids = pinned
+                ? try await api.pinSession(sessionId)
+                : try await api.unpinSession(sessionId)
+            workspace.applyPinned(ids)
+            workspace.setPinned(sessionId, pinned)
         } catch {
             let failure = DshError.normalize(error)
             lastError = failure
@@ -464,7 +556,8 @@ public final class HostSession: ObservableObject, Identifiable {
     /// the swipe action never leaves a row that cannot be removed.
     public func deleteSession(_ sessionId: String) async throws {
         do {
-            _ = try await api.archiveSession(sessionId)
+            _ = try await api.archiveSession(sessionId, stopActivity: true)
+            workspace.setArchived(sessionId, true)
         } catch {
             let failure = DshError.normalize(error)
             if !failure.isEndpointAbsent(SessionApi.sessionArchive) {

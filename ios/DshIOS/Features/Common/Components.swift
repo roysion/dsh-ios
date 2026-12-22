@@ -18,6 +18,9 @@ enum RelativeTime {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
         formatter.dateTimeStyle = .numeric
+        // The copy around these strings is hard-coded Chinese; pinning the
+        // formatter keeps the row in one language on any device.
+        formatter.locale = Locale(identifier: "zh_Hans")
         return formatter
     }()
 
@@ -25,6 +28,7 @@ enum RelativeTime {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
+        formatter.locale = Locale(identifier: "zh_Hans")
         return formatter
     }()
 
@@ -32,6 +36,7 @@ enum RelativeTime {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .none
+        formatter.locale = Locale(identifier: "zh_Hans")
         return formatter
     }()
 
@@ -258,7 +263,10 @@ struct MonoBlock: View {
     var maxHeight: CGFloat = 180
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        // Two-axis: the height cap is a viewport, not a clip. At large Dynamic
+        // Type a multi-line command or JSON payload is taller than the cap, and a
+        // horizontal-only scroll would hide the rest with no way to reach it.
+        ScrollView([.horizontal, .vertical], showsIndicators: false) {
             HStack(alignment: .top, spacing: 0) {
                 if showsDollar {
                     Text("$ ")

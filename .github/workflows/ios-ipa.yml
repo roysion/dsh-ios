@@ -67,7 +67,11 @@ jobs:
           elif [ "$IS_TAG" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION=""
+            # A branch or manual run has no version of its own. Refusing beats
+            # shipping project.yml's default (0.1.0) under a newer release tag:
+            # the in-app updater compares these two strings exactly.
+            echo "::error::a workflow_dispatch build needs an explicit marketing_version; only a v* tag derives one"
+            exit 1
           fi
           BUILD="${INPUT_BUILD:-${GITHUB_RUN_NUMBER}}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"

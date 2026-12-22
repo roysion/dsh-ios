@@ -90,6 +90,9 @@ jobs:
 
       - name: Summarise failures
         if: failure()
+        # The test step runs in `ios/`, so its `tee test.log` lands there; without
+        # this the summary silently greps a missing file and prints nothing.
+        working-directory: ios
         run: |
           set -euo pipefail
           grep -E "(error:|failed|XCTAssert)" test.log | head -80 || true

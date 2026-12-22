@@ -13,6 +13,11 @@ import SwiftUI
 
 struct SessionRowView: View {
     let session: SessionSummary
+    /// Archived state comes from the workspace registry, not from the summary:
+    /// `session/list` has no `archived` field.
+    var archived: Bool = false
+    /// In the registry's global pin set.
+    var pinned: Bool = false
 
     private var title: String {
         if let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
@@ -27,9 +32,11 @@ struct SessionRowView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: DshSpacing.m) {
-            Image(systemName: session.running ? "bolt.horizontal.circle.fill" : "bubble.left.and.text.bubble.right")
+            Image(systemName: session.running
+                ? "bolt.horizontal.circle.fill"
+                : (pinned ? "pin.circle.fill" : "bubble.left.and.text.bubble.right"))
                 .font(DshFont.body)
-                .foregroundColor(session.running ? DshColor.busy : DshColor.textTertiary)
+                .foregroundColor(session.running ? DshColor.busy : (pinned ? DshColor.accent : DshColor.textTertiary))
                 .frame(width: 26)
                 .accessibilityHidden(true)
 
@@ -49,7 +56,10 @@ struct SessionRowView: View {
                     if session.running {
                         DshBadge(text: "运行中", tone: DshColor.busy)
                     }
-                    if session.archived {
+                    if pinned {
+                        DshBadge(text: "已置顶", tone: DshColor.accent)
+                    }
+                    if archived {
                         DshBadge(text: "已归档", tone: DshColor.textSecondary)
                     }
                     if let cwd = session.cwd, !cwd.isEmpty {
@@ -85,6 +95,9 @@ struct SessionListView: View {
     @EnvironmentObject private var router: AppRouter
 
     @State private var showArchived = false
+    /// Folded workspace sections, persisted per host so a return visit keeps the
+    /// shape the user left. Keyed by workspace id, or `SessionGrouping.ungroupedKey`.
+    @State private var collapsedGroups: Set<String> = []
     @State private var renamingSession: SessionSummary?
     @State private var renameText = ""
     @State private var deletingSession: SessionSummary?
@@ -112,8 +125,12 @@ struct SessionListView: View {
                 await session.refresh()
             }
             .task {
+                collapsedGroups = Self.loadCollapsed(host: host)
                 await session.connectIfNeeded()
                 await session.refresh()
+            }
+            .onChange(of: collapsedGroups) { value in
+                Self.saveCollapsed(value, host: host)
             }
             .navigationDestination(isPresented: createdSessionBinding) {
                 if let createdSessionId {
@@ -130,10 +147,12 @@ struct SessionListView: View {
                 Button("保存") { commitRename() }
             }
             .confirmationDialog("归档会话？", isPresented: archivingBinding, titleVisibility: .visible) {
-                Button("归档") { commitArchive() }
+                Button(archivingSession?.running == true ? "停止并归档" : "归档") { commitArchive() }
                 Button("取消", role: .cancel) { archivingSession = nil }
             } message: {
-                Text("归档后会话仍在主机上，可通过「显示已归档」找回。")
+                Text(archivingSession?.running == true
+                    ? "这个会话正在运行，归档会先停止它当前的 turn、子代理和后台任务。归档后可以随时取消归档。"
+                    : "归档后会话仍在主机上，可通过「显示已归档」或「取消归档」找回。")
             }
             .confirmationDialog("删除会话？", isPresented: deletingBinding, titleVisibility: .visible) {
                 Button("删除", role: .destructive) { commitDelete() }
@@ -172,7 +191,7 @@ struct SessionListView: View {
             }
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                     connectionBanner
 
                     if let error = session.lastError, session.sessions.isEmpty {
@@ -184,17 +203,27 @@ struct SessionListView: View {
                         emptyState
                     } else {
                         listHeader
-                        ForEach(visibleSessions) { item in
-                            sessionRow(item)
-                            Divider()
-                                .overlay(DshColor.hairline)
-                                .padding(.leading, DshSpacing.l)
+                        ForEach(groups) { group in
+                            Section {
+                                if !collapsedGroups.contains(group.id) {
+                                    ForEach(group.sessions) { item in
+                                        sessionRow(item)
+                                        Divider()
+                                            .overlay(DshColor.hairline)
+                                            .padding(.leading, DshSpacing.l)
+                                    }
+                                }
+                            } header: {
+                                groupHeader(group)
+                            }
                         }
                     }
                 }
                 .padding(.bottom, DshSpacing.xxl)
             }
-            .animation(.easeOut(duration: DshMotion.standard), value: visibleSessions.map(\.id))
+            .animation(.easeOut(duration: DshMotion.standard), value: groups.map { group in
+                "\(group.id):\(group.sessions.map(\.id).joined(separator: ","))"
+            })
         }
     }
 
@@ -202,7 +231,7 @@ struct SessionListView: View {
         HStack(alignment: .center, spacing: DshSpacing.s) {
             SectionHeader(
                 title: "会话",
-                detail: "共 \(session.sessions.count) 个"
+                detail: groupingSummary
             )
             Spacer(minLength: 0)
             if archivedCount > 0 {
@@ -279,7 +308,10 @@ struct SessionListView: View {
     private func sessionRow(_ item: SessionSummary) -> some View {
         SwipeActionsRow(actions: swipeActions(for: item)) {
             NavigationLink(value: AppRoute.chat(host, sessionId: item.id)) {
-                SessionRowView(session: item)
+                SessionRowView(
+                    session: item,
+                    archived: session.workspace.isArchived(item.id),
+                    pinned: session.workspace.isPinned(item.id))
                     .dshAccessibilityRow(
                         label: item.title ?? "新会话",
                         hint: "打开会话",
@@ -297,7 +329,26 @@ struct SessionListView: View {
                 } label: {
                     Label("重命名", systemImage: "pencil")
                 }
-                if !item.archived {
+                if session.workspace.isPinned(item.id) {
+                    Button {
+                        togglePin(item, pinned: false)
+                    } label: {
+                        Label("取消置顶", systemImage: "pin.slash")
+                    }
+                } else {
+                    Button {
+                        togglePin(item, pinned: true)
+                    } label: {
+                        Label("置顶", systemImage: "pin")
+                    }
+                }
+                if session.workspace.isArchived(item.id) {
+                    Button {
+                        restoreSession(item)
+                    } label: {
+                        Label("取消归档", systemImage: "archivebox.fill")
+                    }
+                } else {
                     Button {
                         archivingSession = item
                     } label: {
@@ -345,33 +396,157 @@ struct SessionListView: View {
 
     // MARK: Derived
 
-    private var visibleSessions: [SessionSummary] {
-        let filtered = showArchived ? session.sessions : session.sessions.filter { !$0.archived }
-        return filtered.sorted { lhs, rhs in
-            (lhs.updatedAt ?? .distantPast) > (rhs.updatedAt ?? .distantPast)
+    /// The grouped list DSH shows: one section per workspace in the Host's order,
+    /// then the ungrouped bucket. Until the first `workspace/follow` baseline
+    /// arrives — and on a Host without the workspace API — everything sits in one
+    /// flat "会话" section, which is exactly the old behaviour.
+    private var groups: [SessionGroup] {
+        let snapshot = session.workspace
+        guard !snapshot.isEmpty else {
+            let summaries = Dictionary(session.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let ids = SessionGrouping.orderedIds(
+                members: session.sessions.map(\.id),
+                manual: [],
+                summaries: summaries,
+                snapshot: snapshot,
+                includeArchived: showArchived)
+            let rows = ids.compactMap { summaries[$0] }
+            return rows.isEmpty
+                ? []
+                : [SessionGroup(id: "flat", title: "会话", path: nil, isUngrouped: true, sessions: rows)]
+        }
+        return SessionGrouping.groups(
+            sessions: session.sessions,
+            snapshot: snapshot,
+            includeArchived: showArchived)
+    }
+
+    /// Archived sessions the registry knows about; `session/list` has no flag.
+    private var archivedCount: Int {
+        session.workspace.archivedSessionIds.count
+    }
+
+    private var groupingSummary: String {
+        let workspaces = session.workspace.workspaces.count
+        if workspaces == 0 { return "共 \(session.sessions.count) 个" }
+        return "\(workspaces) 个工作区 · 共 \(session.sessions.count) 个"
+    }
+
+    /// One section header: fold toggle, title, count, backing directory and a
+    /// shortcut to start a session in that workspace.
+    private func groupHeader(_ group: SessionGroup) -> some View {
+        let collapsed = collapsedGroups.contains(group.id)
+        return HStack(spacing: DshSpacing.s) {
+            Button {
+                toggleCollapsed(group.id)
+            } label: {
+                HStack(spacing: DshSpacing.xs) {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                        .font(DshFont.caption2)
+                        .foregroundColor(DshColor.textTertiary)
+                        .frame(width: 12)
+                    Image(systemName: group.isUngrouped ? "tray" : "folder")
+                        .font(DshFont.caption)
+                        .foregroundColor(DshColor.textSecondary)
+                    Text(group.title)
+                        .font(DshFont.footnote.weight(.semibold))
+                        .foregroundColor(DshColor.text)
+                        .lineLimit(1)
+                    CountBadge(count: group.sessions.count)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(group.title)，\(group.sessions.count) 个会话")
+            .accessibilityHint(collapsed ? "展开分组" : "收起分组")
+
+            Spacer(minLength: 0)
+
+            if !group.isUngrouped {
+                Button {
+                    createSession(in: group.id)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(DshFont.caption)
+                        .frame(minWidth: DshMetrics.hitTarget, minHeight: 32)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("在 \(group.title) 新建会话")
+            }
+        }
+        .padding(.horizontal, DshSpacing.l)
+        .padding(.vertical, DshSpacing.xs)
+        .background(DshColor.groupedCanvas)
+    }
+
+    private func toggleCollapsed(_ id: String) {
+        if collapsedGroups.contains(id) {
+            collapsedGroups.remove(id)
+        } else {
+            collapsedGroups.insert(id)
         }
     }
 
-    private var archivedCount: Int {
-        session.sessions.filter(\.archived).count
+    private static func collapseKey(_ host: HostRef) -> String {
+        "iosAccess.collapsedGroups.\(host.id)"
+    }
+
+    private static func loadCollapsed(host: HostRef) -> Set<String> {
+        let raw = UserDefaults.standard.string(forKey: collapseKey(host)) ?? ""
+        return Set(raw.split(separator: "\n").map(String.init))
+    }
+
+    private static func saveCollapsed(_ value: Set<String>, host: HostRef) {
+        UserDefaults.standard.set(value.sorted().joined(separator: "\n"), forKey: collapseKey(host))
     }
 
     // MARK: Actions
 
-    private func createSession() {
+    private func createSession(in workspaceId: String? = nil) {
         guard !isCreating else { return }
         isCreating = true
         Task {
             do {
-                let created = try await session.createSession()
+                let created = try await session.createSession(in: workspaceId)
                 isCreating = false
                 await session.refresh()
+                // The Host appends the new session to the workspace's sessionIds;
+                // reopening the stream picks that up immediately.
+                await session.refreshWorkspace()
                 createdSessionId = created.id
             } catch let error as DshError {
                 isCreating = false
                 actionErrorMessage = error.userMessage
             } catch {
                 isCreating = false
+                actionErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Pin or unpin a row; the pin set is global and leads every section.
+    private func togglePin(_ item: SessionSummary, pinned: Bool) {
+        Task {
+            do {
+                try await session.setPinned(item.id, pinned: pinned)
+            } catch let error as DshError {
+                actionErrorMessage = error.userMessage
+            } catch {
+                actionErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Restore an archived session to its section.
+    private func restoreSession(_ item: SessionSummary) {
+        Task {
+            do {
+                try await session.unarchiveSession(item.id)
+                await session.refresh()
+            } catch let error as DshError {
+                actionErrorMessage = error.userMessage
+            } catch {
                 actionErrorMessage = error.localizedDescription
             }
         }
@@ -404,7 +579,9 @@ struct SessionListView: View {
         archivingSession = nil
         Task {
             do {
-                try await session.archiveSession(item.id)
+                // A session with running work is refused unless the archive also
+                // stops it, and the confirmation dialog says so.
+                try await session.archiveSession(item.id, stopActivity: item.running)
                 await session.refresh()
             } catch let error as DshError {
                 actionErrorMessage = error.userMessage
@@ -414,15 +591,27 @@ struct SessionListView: View {
         }
     }
 
-    /// Archive is offered only for live sessions: rc.2 has no un-archive call,
-    /// so once archived the row keeps rename/delete.
+    /// Swipes follow the registry: pin/unpin, and archive or restore.
     private func swipeActions(for item: SessionSummary) -> [SwipeAction] {
+        let pinned = session.workspace.isPinned(item.id)
+        let archived = session.workspace.isArchived(item.id)
         var actions: [SwipeAction] = [
             SwipeAction(title: "重命名", systemImage: "pencil", tint: DshColor.neutral) {
                 beginRename(item)
-            }
+            },
+            SwipeAction(
+                title: pinned ? "取消置顶" : "置顶",
+                systemImage: pinned ? "pin.slash" : "pin",
+                tint: DshColor.accent
+            ) {
+                togglePin(item, pinned: !pinned)
+            },
         ]
-        if !item.archived {
+        if archived {
+            actions.append(SwipeAction(title: "取消归档", systemImage: "archivebox.fill", tint: DshColor.success) {
+                restoreSession(item)
+            })
+        } else {
             actions.append(SwipeAction(title: "归档", systemImage: "archivebox", tint: DshColor.warning) {
                 archivingSession = item
             })

@@ -21,7 +21,11 @@ settings:
     CODE_SIGN_ENTITLEMENTS: ""
     PROVISIONING_PROFILE_SPECIFIER: ""
     DEVELOPMENT_TEAM: ""
-    ONLY_ACTIVE_ARCH: "NO"
+  # A Release build must carry the arm64 slice the phone needs, wherever it runs;
+  # Debug keeps ONLY_ACTIVE_ARCH=YES so simulator builds stay fast.
+  configs:
+    Release:
+      ONLY_ACTIVE_ARCH: "NO"
 targets:
   DshIOS:
     type: application
