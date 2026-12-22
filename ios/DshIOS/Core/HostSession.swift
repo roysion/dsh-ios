@@ -272,14 +272,20 @@ public final class HostSession: ObservableObject, Identifiable {
     // MARK: Loss handling
 
     private func installHandlers() {
+        // The loss handler is `@Sendable` and runs off the main actor, so the
+        // weak reference is resolved *before* hopping back: capturing a `weak
+        // var self` inside the `Task` closure would be a capture of a mutable
+        // binding in concurrently-executing code.
         mux.setLossHandler { [weak self] error in
+            guard let self else { return }
             Task { @MainActor in
-                self?.handleLoss(error)
+                self.handleLoss(error)
             }
         }
         eventsStream.setLossHandler { [weak self] error in
+            guard let self else { return }
             Task { @MainActor in
-                self?.handleLoss(error)
+                self.handleLoss(error)
             }
         }
     }

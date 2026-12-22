@@ -173,8 +173,10 @@ final class TranscriptTests: XCTestCase {
         XCTAssertTrue(model.items.first?.streaming ?? false)
 
         // The durable message commits the same text; the draft row goes away.
+        // The turn itself is still open — only `turn/end` closes it — so
+        // `isStreaming` deliberately stays true here.
         model.apply(followFrame: eventFrame(assistantMessage(seq: 1, text: "Hello")))
-        XCTAssertFalse(model.isStreaming)
+        XCTAssertTrue(model.isStreaming, "a durable message does not end the turn")
         XCTAssertEqual(model.items.count, 1)
         XCTAssertEqual(model.items.first?.id, "a1")
         XCTAssertEqual(model.items.first?.text, "Hello")

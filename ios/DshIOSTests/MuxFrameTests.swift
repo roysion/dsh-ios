@@ -20,7 +20,10 @@ final class MuxFrameTests: XCTestCase {
         XCTAssertEqual(json["payload"]?["args"]?["request"]?["address"]?.stringValue, "session-1")
 
         let text = try frame.encodedString()
-        XCTAssertTrue(text.contains("\"endpoint\":\"session/follow\""))
+        // Foundation's JSONEncoder escapes `/` as `\/`, which is still the same
+        // JSON string, so compare the decoded value rather than the raw bytes.
+        let roundTripped = try JSONValue.decode(from: text)
+        XCTAssertEqual(roundTripped.string("endpoint"), "session/follow")
         XCTAssertFalse(text.contains("\"method\""))
     }
 

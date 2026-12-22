@@ -38,6 +38,13 @@ targets:
         # this client needs neither: it reaches DSH over the plugin's own
         # listener and bearer token, not via APNs or a shared container.
         CODE_SIGN_ENTITLEMENTS: ""
+      # The unit-test bundle reaches the app's `internal` types through
+      # `@testable import DshIOS`, which only works when the app is compiled for
+      # testing. XcodeGen's Debug preset sets this too, but pinning it keeps
+      # `ios-tests.yml` independent of preset defaults.
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: "YES"
     # No `info:` block on purpose: XcodeGen would regenerate the committed
     # Info.plist from these properties and drop keys it does not know
     # (UIFileSharingEnabled, ITSAppUsesNonExemptEncryption, the scene manifest
