@@ -38,8 +38,8 @@ real DSH instance or in CI, not merely written.
 - [x] Reconnect with 0.5/1/2/4/8/10 s backoff and 50–100 % jitter; `$events` reopened per generation.
 - [x] In-app update: GitHub release check, progress download, SHA256 verification, automatic share sheet, Files fallback.
 - [x] Settings: connection, identity, models, appearance, diagnostics, update, about.
-- [x] `ios/DshIOSTests/` (7 files, 63 test methods) — executed on an iPhone
-  simulator by `ios-tests.yml`: **63 tests, 0 failures**. The build host has no
+- [x] `ios/DshIOSTests/` (8 files, 76 test methods) — executed on an iPhone
+  simulator by `ios-tests.yml`: **76 tests, 0 failures**. The build host has no
   Swift toolchain, so the tests are run by GitHub's free macOS runners; see the
   Phase 5 ledger for the two failures the first real run exposed.
 
@@ -79,7 +79,7 @@ Measured with `tools/probe-client.mjs` against a real DSH instance
 | `WS /api/remote.mux` + `$events` | first item `value` = `{type:"ready",clientId,host}` |
 | `POST /api/ios-access/devices/revoke` | `200`; the revoked device then gets `401` |
 | Three plugins in one profile (`dsh-mobile`, `dsh-go-bridge`, `ios-access`) | all routes registered, no duplicate-path/parse/port error — `docs/COEXISTENCE.md` |
-| `ios-tests.yml` — `xcodebuild test` on an iPhone simulator | **63 tests, 0 failures** (`Executed 63 tests, with 0 failures`) |
+| `ios-tests.yml` — `xcodebuild test` on an iPhone simulator | **76 tests, 0 failures** (`Executed 76 tests, with 0 failures`) |
 
 The first real simulator run (run `50985044308`) failed two assertions, both of
 which were test bugs rather than product bugs:
@@ -96,9 +96,9 @@ binding in concurrently-executing code; the weak reference is now resolved
 before the hop.
 
 Because no Swift toolchain exists on the build host, the Core layer and all
-seven test files are additionally type-checked off-device against a Linux Swift
+eight test files are additionally type-checked off-device against a Linux Swift
 5.9 toolchain, with small stand-ins for `Combine`, `Security`, `CryptoKit` and
-`XCTest` (13 sources + 7 test files, **0 type errors**). Executing the tests
+`XCTest` (14 sources + 8 test files, **0 type errors**). Executing the tests
 there is not yet reliable — the `@MainActor` `HostStore` cases stall on Linux,
 which looks like a harness limitation rather than a product bug — so the harness
 is used for type-checking only and `ios-tests.yml` on macOS stays the
