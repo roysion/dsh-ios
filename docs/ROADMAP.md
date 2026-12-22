@@ -172,6 +172,19 @@ renders the old flat layout, so an older Host keeps working.
 | `project.yml` | `ONLY_ACTIVE_ARCH=NO` applied to Debug too, slowing every simulator build | Release only |
 | `SettingsView` | "协议与安装文档" linked the upstream README; force-unwrapped URLs; a failed reconnect only reported when the state was `.offline` | correct links, no force unwrap, report every non-connected outcome |
 
+### The update card
+
+The flow already existed (check → download with byte progress → SHA-256 gate →
+automatic `UIActivityViewController`), but three things kept the user from
+seeing it work:
+
+| Problem | Fix |
+|---|---|
+| The card was an overlay at the *bottom* of the root view, exactly where the tab bar and the keyboard live | it floats at the top now, above the content, with the card chrome it already had |
+| The feed was polled **once per launch**, so a release published while the app was backgrounded was never offered | the app re-checks when it returns to the foreground (the checker's 30-minute throttle still gates the request) |
+| A dismissal hid the banner for good, because nothing reset it | a *different* release on offer clears the dismissal; the same one stays hidden until 稍后/跳过 is undone in settings |
+| Swiping the share sheet or the pairing sheet away left its `item` binding non-nil | both sheets clear it `onDismiss` |
+
 Not yet verified, and why:
 
 - **Anything on a real iPhone.** The client compiles in CI but has never been
@@ -180,5 +193,9 @@ Not yet verified, and why:
 - **The in-app update flow end to end.** Three releases now exist, so a v0.1.1
   install has something newer to find; the download path is still unexercised.
 - **`session/follow` transcript assembly.** Needs a live model turn.
+- **mDNS discovery in the client.** The plugin advertises `_dships._tcp` and
+  `Info.plist` declares `NSBonjourServices`, but the iOS app has no `NWBrowser`
+  yet, so a host is still added by QR or by typing the address. Declaring the
+  key without browsing is inert, not broken.
 - **mDNS discovery, Windows/Docker/DSM/fnOS networking.** No such hardware here;
   see `docs/NETWORKING.md` for the assumptions.
