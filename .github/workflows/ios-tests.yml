@@ -57,18 +57,12 @@ jobs:
         id: sim
         run: |
           set -euo pipefail
-          UDID=$(xcrun simctl list devices available --json | python3 -c '
-import json, sys
-data = json.load(sys.stdin)["devices"]
-for runtime in sorted(data, reverse=True):
-    if "iOS" not in runtime:
-        continue
-    for device in data[runtime]:
-        if device.get("isAvailable") and device["name"].startswith("iPhone"):
-            print(device["udid"])
-            raise SystemExit(0)
-raise SystemExit("no available iPhone simulator")
-')
+          UDID=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/ {print $2; exit}')
+          if [ -z "${UDID:-}" ]; then
+            echo "::error::no available iPhone simulator on this image"
+            xcrun simctl list devices available
+            exit 1
+          fi
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
           echo "using simulator $UDID"
 
