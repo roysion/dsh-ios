@@ -136,6 +136,30 @@ If pairing fails with `PAIRING_CLOSED`, reopen pairing in DSH; the token is
 one-time and short-lived. If the app stops launching after 7 days, re-sign and
 reinstall via your chosen route.
 
+## Updating from inside the app
+
+There is no App Store channel, so the app updates itself from GitHub Releases:
+
+1. On launch (at most once per 30 minutes) it reads
+   `releases/latest` for this repository and compares the `v*` tag with its own
+   `CFBundleShortVersionString`. A newer tag shows a banner: **发现新版本 X**.
+2. Tapping 更新 downloads `DshIOS-unsigned.ipa` with a progress bar (bytes,
+   speed, remaining time, cancel) and verifies it against the release's
+   `SHA256SUMS`.
+3. When the download finishes the **system share sheet opens automatically**.
+   Hand the file to SideStore / AltStore / Sideloadly to re-sign and install.
+4. If the share sheet is dismissed, **设置 → 更新 → 在文件中显示** copies the
+   verified IPA to `Documents/Updates`, visible in the Files app under
+   *On My iPhone → DSH* (`UIFileSharingEnabled`).
+
+The tag is the version: tagging `v0.2.0` publishes an IPA whose
+`CFBundleShortVersionString` is `0.2.0`, which is what the checker compares.
+A build made with `workflow_dispatch` and `release=false` therefore cannot be
+offered as an update.
+
+Skipped versions are remembered; 设置 → 更新 has **检查更新** to force a check
+and **清除跳过** to re-enable the banner.
+
 ## What is not possible with a free Apple ID
 
 To be explicit about what no self-signing route can give you:
