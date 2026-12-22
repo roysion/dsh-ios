@@ -128,6 +128,50 @@ plugin (scratch `DSH_HOME`, port 3547): the selection
 both answered `/ios/health`, `/pairing/open` produced a different origin per
 address, and the choice persisted in the version-2 shape.
 
+## Phase 7 — Session list parity and a full sweep (field report 2)
+
+The second field report had three parts: the phone's session list does not look
+like DSH's; the update card should be a floating card with progress and an
+automatic share sheet; and "查修 bug" everywhere.
+
+### Workspace grouping (this is why the list looked flat)
+
+The phone only knew `session/list` + `$events`, and neither carries a workspace:
+`SessionSummary` has no `workspaceId`, and (measured) **no `archived` field
+either**, so the old "已归档" badge and the archived filter could never fire.
+Membership, pins and the archive set live in `workspace/follow` — an endpoint the
+client never opened.
+
+Now measured against a live Host and implemented:
+
+| Fact | Wire |
+|---|---|
+| Workspace, its manual session order | `{type:"baseline", value:{items:[{workspaceId,path,title,sessionIds,…}], archivedSessionIds, pinnedSessionIds}}` |
+| Session created in a workspace | `session/create {request:{workspaceId}}` → id appears in that workspace's `sessionIds` |
+| Session created with `cwd` only | belongs to **no** workspace → ungrouped bucket |
+| Pin / archive | `workspace/pinSession`, `unpinSession`, `archiveSession{stopActivity?}`, `unarchiveSession` |
+
+`SessionGrouping` reproduces the desktop derivation from
+`packages/client/ui-workspace/src/client/tree.ts`: sections in the Host's
+workspace order with an ungrouped bucket last; inside a section the blank
+placeholder leads, then pinned rows in their existing order, then the rest in
+the Host's order; the ungrouped bucket sorts by recency first. The list renders
+collapsible sections (persisted per host), a per-workspace "new session" button,
+pin/unpin, archive/restore (archiving a running session offers "停止并归档") and a
+greyed archived state. `GET`ting the list before the baseline arrives still
+renders the old flat layout, so an older Host keeps working.
+
+### Bugs found and fixed by the sweep
+
+| Where | Defect | Fix |
+|---|---|---|
+| `Components.swift` `MonoBlock` | capped height but only scrolled horizontally, so long commands/JSON were clipped with no way to read the rest (worse at large Dynamic Type) | two-axis scroll |
+| `Components.swift` `RelativeTime` | formatters followed the device locale, so a non-Chinese phone read "刚刚" next to "3 min ago" | pin `zh_Hans` |
+| `ios-tests.yml` | the failure summary grepped `test.log` from the repo root while the test step wrote `ios/test.log`, so it always printed nothing | `working-directory: ios` |
+| `ios-ipa.yml` | a manual dispatch without `marketing_version` built with `project.yml`'s 0.1.0 and skipped the version assert — a release could ship a wrong version | fail closed |
+| `project.yml` | `ONLY_ACTIVE_ARCH=NO` applied to Debug too, slowing every simulator build | Release only |
+| `SettingsView` | "协议与安装文档" linked the upstream README; force-unwrapped URLs; a failed reconnect only reported when the state was `.offline` | correct links, no force unwrap, report every non-connected outcome |
+
 Not yet verified, and why:
 
 - **Anything on a real iPhone.** The client compiles in CI but has never been

@@ -142,6 +142,30 @@ POST /api/<namespace>/<method>
 - 作答走 §4 的 unary `$events/result`（键是 `outcome`），带**当前代** `clientId`；已结算也返回 ok，收到 "identifies no active event stream" 重试 2 次。
 - 任一客户端作答都会广播 `cancel`，其它端的卡片必须消失。
 
+### `workspace/follow`（会话分组）
+
+`open` 的 `endpoint` 为 `workspace/follow`，`payload` 为 `{"args":{}}`（该方法没有请求参数）。首帧是 baseline，之后是增量；**每代都要重开**，与 `$events` 同一规则。
+
+```json
+{"type":"baseline","value":{
+   "items":[{"workspaceId":"…","path":"/…","title":"…","sessionIds":["…"],
+             "createdAt":"ISO","updatedAt":"ISO"}],
+   "archivedSessionIds":["…"],"pinnedSessionIds":["…"]}}
+{"type":"upsert","workspace":{…}}
+{"type":"remove","workspaceId":"…"}
+{"type":"order","workspaceIds":["…"]}
+{"type":"archived","archivedSessionIds":["…"]}
+{"type":"pinned","pinnedSessionIds":["…"]}
+{"type":"replace","value":{baseline 形状}}
+```
+
+要点（均为实测，2026-12）：
+
+- `session/list` 的行**没有** `archived` 字段，也没有 `workspaceId`：归档集合与工作区归属只存在于这条流里。
+- 用 `session/create` 的 `workspaceId` 建的会话会被**追加**进该工作区的 `sessionIds`；用 `cwd` 建的会话不属于任何工作区（落进未分组）。
+- `workspace/pinSession`/`unpinSession` 返回完整 `pinnedSessionIds`；`archiveSession` 返回完整 `archivedSessionIds`，并且归档会**顺带清除置顶**。归档正在运行的会话会被拒（`workspace/session-active`），除非请求带 `stopActivity: true`。
+- 排序与桌面端 `packages/client/ui-workspace/src/client/tree.ts` 一致：分组顺序 = Host 的工作区顺序，未分组置末；组内顺序 = **空白会话占位 → 置顶行（保持相对顺序）→ 其余按 Host 的 `sessionIds` 顺序**；未分组桶先按 `updatedAt` 倒序再套同样的分区；归档行保留原位置（灰显），`includeArchived=false` 时整行隐藏。
+
 ## 6. Swift 侧冻结接口（`ios/DshIOS/Core/`）
 
 ```swift

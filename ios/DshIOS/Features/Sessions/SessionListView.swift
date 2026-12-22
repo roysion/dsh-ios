@@ -365,15 +365,44 @@ struct SessionListView: View {
         }
     }
 
-    private var menu: some View {
-        Menu {
+    /// "New session" chooses its workspace, like the desktop's new-session row.
+    @ViewBuilder
+    private var newSessionMenu: some View {
+        if session.workspace.workspaces.isEmpty {
             Button {
                 createSession()
             } label: {
                 Label("新建会话", systemImage: "square.and.pencil")
             }
+        } else {
+            Menu {
+                ForEach(session.workspace.workspaces) { workspace in
+                    Button {
+                        createSession(in: workspace.id)
+                    } label: {
+                        Label(workspace.displayTitle, systemImage: "folder")
+                    }
+                }
+                Divider()
+                Button {
+                    createSession()
+                } label: {
+                    Label("不指定工作区", systemImage: "tray")
+                }
+            } label: {
+                Label("新建会话", systemImage: "square.and.pencil")
+            }
+        }
+    }
+
+    private var menu: some View {
+        Menu {
+            newSessionMenu
             Button {
-                Task { await session.refresh() }
+                Task {
+                    await session.refresh()
+                    await session.refreshWorkspace()
+                }
             } label: {
                 Label("刷新", systemImage: "arrow.clockwise")
             }
