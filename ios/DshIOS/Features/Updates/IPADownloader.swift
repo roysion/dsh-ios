@@ -106,12 +106,19 @@ enum UpdateFileStore {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    /// Where a transfer's bytes are staged before the checksum gate accepts them.
+    /// @param identifier - URLSession task identifier.
+    /// @returns the staging path (the file may not exist yet).
+    static func stagedURL(for identifier: Int) -> URL {
+        updatesDirectory.appendingPathComponent("\(identifier)-download.staging.ipa")
+    }
+
     /// Moves URLSession's temporary file to a staged path. Must run synchronously
     /// inside `didFinishDownloadingTo`, before iOS deletes the temporary file.
     static func stage(_ location: URL, identifier: Int) throws -> URL {
         let directory = updatesDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let staged = directory.appendingPathComponent("\(identifier)-download.staging.ipa")
+        let staged = stagedURL(for: identifier)
         try? FileManager.default.removeItem(at: staged)
         try FileManager.default.moveItem(at: location, to: staged)
         return staged
@@ -263,6 +270,11 @@ final class IPADownloader: NSObject, ObservableObject {
     /// `UpdateError.cancelled`; a no-op when nothing is running.
     func cancel() {
         cancelRequested = true
+        if let identifier = currentTaskIdentifier {
+            // A partial file would otherwise sit in Documents/Updates until the
+            // next successful install prunes it.
+            UpdateFileStore.discard(UpdateFileStore.stagedURL(for: identifier))
+        }
         task?.cancel()
         task = nil
         currentTaskIdentifier = nil
@@ -364,6 +376,17 @@ extension IPADownloader: URLSessionDownloadDelegate {
         didFinishDownloadingTo location: URL
     ) {
         let identifier = downloadTask.taskIdentifier
+        // URLSession hands the body to this delegate even for a 404 page. Without
+        // this check an error page is installed as the IPA and only the checksum
+        // gate notices — or, on a release with no published checksum, nothing does.
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode
+        if let status, !(200..<300).contains(status) {
+            Task { @MainActor [weak self] in
+                guard let self, identifier == self.currentTaskIdentifier else { return }
+                self.finish(throwing: UpdateError.http(status))
+            }
+            return
+        }
         do {
             // Synchronous: `location` is deleted as soon as this method returns.
             let staged = try UpdateFileStore.stage(location, identifier: identifier)

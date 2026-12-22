@@ -28,6 +28,7 @@ final class UpdateCoordinator: ObservableObject {
         case available
         case downloading
         case ready
+        case failed
     }
 
     /// The app-wide instance. `DshIOSApp` holds it with `@StateObject`, and
@@ -51,6 +52,9 @@ final class UpdateCoordinator: ObservableObject {
     /// The release the banner was last shown for, so a dismissal only hides that
     /// one version and a newer tag re-opens the card.
     private var lastOfferedVersion: String?
+    /// Set when the user cancelled after the bytes had landed but before the
+    /// checksum gate answered.
+    private var cancelAfterDownload = false
 
     init(checker: UpdateChecker? = nil, downloader: IPADownloader? = nil) {
         self.checker = checker ?? UpdateChecker()
@@ -116,7 +120,9 @@ final class UpdateCoordinator: ObservableObject {
             return .downloading
         case .ready:
             return .ready
-        case .idle, .checking, .failed:
+        case .failed:
+            return .failed
+        case .idle, .checking:
             return .hidden
         }
     }
@@ -161,8 +167,18 @@ final class UpdateCoordinator: ObservableObject {
         checker.markDownloading(.zero)
         DiagnosticsLog.shared.record("updates", "download \(release.assetName) (\(release.versionText))")
 
+        cancelAfterDownload = false
         do {
             let url = try await downloader.download(release)
+            if cancelAfterDownload {
+                // The user cancelled while the bytes were already on disk; the
+                // checksum pass must not turn that into a "ready" card.
+                cancelAfterDownload = false
+                UpdateFileStore.discard(url)
+                checker.restoreAvailable()
+                DiagnosticsLog.shared.record("updates", "cancel honoured after transfer")
+                return
+            }
             // The file is installed and complete at this point; only now may the
             // checksum be verified and the share sheet opened.
             checker.markDownloading(downloader.progress)
@@ -174,11 +190,19 @@ final class UpdateCoordinator: ObservableObject {
         }
     }
 
-    /// Cancels an in-flight download (the banner's 取消 button).
+    /// Cancels an in-flight download (the card's 取消 button).
+    ///
+    /// The transfer can already be finished while the SHA-256 pass still runs;
+    /// that window used to make the button do nothing at all.
     func cancel() {
-        guard downloader.isDownloading else { return }
+        guard case .downloading = checker.phase else { return }
         DiagnosticsLog.shared.record("updates", "cancel requested")
-        downloader.cancel()
+        if downloader.isDownloading {
+            cancelAfterDownload = true
+            downloader.cancel()
+            return
+        }
+        cancelAfterDownload = true
     }
 
     /// Re-opens the share sheet for the verified file (banner or settings row).

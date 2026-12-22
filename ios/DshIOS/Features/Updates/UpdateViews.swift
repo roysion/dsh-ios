@@ -294,6 +294,9 @@ struct UpdateProgressView: View {
 struct UpdateReadyBanner: View {
     let url: URL
     var versionText: String? = nil
+    /// The release published no checksum (no `SHA256SUMS`, no GitHub digest), so
+    /// the file could not be verified — say so instead of implying it was.
+    var checksumMissing: Bool = false
     var onShare: () -> Void
     var onDismiss: () -> Void
 
@@ -327,6 +330,13 @@ struct UpdateReadyBanner: View {
                 .foregroundColor(DshColor.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+
+            if checksumMissing {
+                Label("这个版本没有发布校验和，文件未校验。安装前请确认来源。", systemImage: "exclamationmark.triangle")
+                    .font(DshFont.caption)
+                    .foregroundColor(DshColor.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: DshSpacing.s) {
                 Button("分享安装包") {
@@ -370,6 +380,63 @@ struct UpdateReadyBanner: View {
 /// `UpdateSettingsSection()` — no arguments — works inside any `Form`/`List` and
 /// talks to the app-wide `UpdateCoordinator.shared`. An explicit coordinator can
 /// be injected (`UpdateSettingsSection(coordinator:)`) for previews or tests.
+/// "更新失败": keeps the failure on screen after the alert is dismissed, with a
+/// retry that re-offers the same release without polling GitHub again.
+@MainActor
+struct UpdateFailureBanner: View {
+    var message: String?
+    var onRetry: () -> Void
+    var onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.s) {
+            HStack(spacing: DshSpacing.s) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(DshFont.title3)
+                    .foregroundColor(DshColor.warning)
+                    .accessibilityHidden(true)
+                Text("更新失败")
+                    .font(DshFont.subheadlineEmphasized)
+                    .foregroundColor(DshColor.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: DshSpacing.xs)
+                Button {
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(DshFont.caption)
+                        .foregroundColor(DshColor.textTertiary)
+                        .frame(width: DshMetrics.hitTarget, height: DshMetrics.hitTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+
+            if let message, !message.isEmpty {
+                Text(message)
+                    .font(DshFont.caption)
+                    .foregroundColor(DshColor.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: DshSpacing.s) {
+                Button("重试") {
+                    onRetry()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(DshSpacing.l)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .dshBannerSurface()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(message.map { "更新失败：\($0)" } ?? "更新失败")
+    }
+}
+
 @MainActor
 struct UpdateSettingsSection: View {
     @ObservedObject private var coordinator: UpdateCoordinator
@@ -699,10 +766,21 @@ struct UpdateFlowModifier: ViewModifier {
             UpdateReadyBanner(
                 url: url,
                 versionText: coordinator.release?.versionText,
+                checksumMissing: coordinator.release.map {
+                    $0.checksums == nil && $0.ipa.digest == nil
+                } ?? false,
                 onShare: { coordinator.share() },
                 onDismiss: { coordinator.dismiss() }
             )
-        case .idle, .checking, .failed:
+        case .failed:
+            // A failure used to render nothing, so the card simply vanished and
+            // the only explanation was a modal alert the user had already closed.
+            UpdateFailureBanner(
+                message: coordinator.failureMessage,
+                onRetry: { coordinator.retry() },
+                onDismiss: { coordinator.dismiss() }
+            )
+        case .idle, .checking:
             EmptyView()
         }
     }

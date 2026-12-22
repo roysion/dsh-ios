@@ -559,6 +559,7 @@ final class UpdateChecker: ObservableObject {
             return nil
         }
 
+        let previousPhase = phase
         phase = .checking
         do {
             var request = URLRequest(url: endpoint)
@@ -584,8 +585,15 @@ final class UpdateChecker: ObservableObject {
                 break
             case 304:
                 DiagnosticsLog.shared.record("updates", "feed unchanged (304)")
-                phase = .idle
-                return nil
+                // "Nothing changed" must not hide a card the last 200 opened: a
+                // settings-screen check would otherwise make the offer disappear.
+                switch previousPhase {
+                case .available, .downloading, .ready:
+                    phase = previousPhase
+                case .idle, .checking, .failed:
+                    phase = .idle
+                }
+                return availableRelease
             case 403 where http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0":
                 throw UpdateError.rateLimited(Self.rateLimitMessage(http))
             case 429:
