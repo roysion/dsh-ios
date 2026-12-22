@@ -155,6 +155,27 @@ struct SettingsView: View {
 
     private var connectionSection: some View {
         Section {
+            if status.keyChanged {
+                HStack(alignment: .top, spacing: DshSpacing.s) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(DshFont.caption)
+                        .foregroundColor(DshColor.warning)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("主机身份已变化")
+                            .font(DshFont.subheadlineEmphasized)
+                            .foregroundColor(DshColor.text)
+                        Text("实例标识与配对时不同。可能是 DSH 重装、状态目录被移动，也可能不是同一台机器。确认后再继续使用。")
+                            .font(DshFont.caption)
+                            .foregroundColor(DshColor.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("主机身份已变化，实例标识与配对时不同")
+            }
+
             if let origin = originURL {
                 KeyValueRow(label: "主机地址", value: origin.absoluteString, monospaced: true, selectable: true)
             }

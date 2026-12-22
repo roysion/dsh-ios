@@ -309,12 +309,12 @@ final class IPADownloader: NSObject, ObservableObject {
         finish(with: destination)
     }
 
-    private func completeWithFailure(identifier: Int, error: Error) {
+    private func completeWithFailure(identifier: Int, message: String, cancelled: Bool) {
         guard identifier == currentTaskIdentifier else { return }
-        if let urlError = error as? URLError, urlError.code == .cancelled {
+        if cancelled {
             finish(throwing: UpdateError.cancelled)
         } else {
-            finish(throwing: UpdateError.network("下载失败：\(error.localizedDescription)"))
+            finish(throwing: UpdateError.network("下载失败：\(message)"))
         }
     }
 
@@ -388,8 +388,10 @@ extension IPADownloader: URLSessionDownloadDelegate {
         // Success is finished from `didFinishDownloadingTo`; here only failures
         // (including cancellation) need an answer.
         guard let error else { return }
+        let message = error.localizedDescription
+        let cancelled = (error as? URLError)?.code == .cancelled
         Task { @MainActor [weak self] in
-            self?.completeWithFailure(identifier: identifier, error: error)
+            self?.completeWithFailure(identifier: identifier, message: message, cancelled: cancelled)
         }
     }
 }

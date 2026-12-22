@@ -297,12 +297,14 @@ public struct ConfigurableProvider: Identifiable, Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedId: String
         if let route = try? container.decodeIfPresent(String.self, forKey: .id), !route.isEmpty {
-            id = route
+            decodedId = route
         } else {
-            id = (try? container.decodeIfPresent(String.self, forKey: .route)) ?? ""
+            decodedId = (try? container.decodeIfPresent(String.self, forKey: .route)) ?? ""
         }
-        name = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? id
+        id = decodedId
+        name = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? decodedId
         configured = (try? container.decodeIfPresent(Bool.self, forKey: .configured)) ?? false
         registered = (try? container.decodeIfPresent(Bool.self, forKey: .registered)) ?? false
     }
@@ -475,8 +477,9 @@ public struct WorkspaceFileEntry: Identifiable, Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        name = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? ""
-        path = (try? container.decodeIfPresent(String.self, forKey: .path)) ?? name
+        let decodedName = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        name = decodedName
+        path = (try? container.decodeIfPresent(String.self, forKey: .path)) ?? decodedName
         switch (try? container.decodeIfPresent(String.self, forKey: .type)) ?? "" {
         case "directory": kind = .directory
         case "file": kind = .file
@@ -559,6 +562,7 @@ public enum EndpointCapability: String, CaseIterable, Sendable {
     case workspaceFilesList = "workspaceFiles/list"
     case fileUploadsUpload = "fileUploads/upload"
     case uploadFileBinary = "session/uploadFileBinary"
+    case pluginManagerListBundles = "pluginManager/listBundles"
 
     /// Arguments that are valid for a probe, or `nil` when the endpoint needs a
     /// real id and cannot be probed cheaply.
@@ -566,7 +570,8 @@ public enum EndpointCapability: String, CaseIterable, Sendable {
         switch self {
         case .sessionList:
             return ["_request": .object([:])]
-        case .modelsCatalog, .llmListProviders, .llmListConfigurableProviders, .settingsDescribe:
+        case .modelsCatalog, .llmListProviders, .llmListConfigurableProviders, .settingsDescribe,
+             .pluginManagerListBundles:
             return [:]
         case .sessionCreate, .sessionPrompt, .sessionCancel, .sessionRename, .sessionPage,
              .sessionSelectModel, .sessionUpdateQueue, .sessionAttachment, .sessionArchive,
@@ -603,6 +608,7 @@ public final class SessionApi: @unchecked Sendable {
     public static let settingsDescribe = "settings/describe"
     public static let workspaceFilesList = "workspaceFiles/list"
     public static let fileUploadsUpload = "fileUploads/upload"
+    public static let pluginManagerListBundles = "pluginManager/listBundles"
     /// The raw-byte route, an HTTP path rather than an RPC endpoint.
     public static let uploadBinaryPath = "/api/session/uploadFileBinary"
 
@@ -902,6 +908,18 @@ public final class SessionApi: @unchecked Sendable {
         ])
         let raw = value.array("entries") ?? value.arrayValue ?? []
         return raw.compactMap { row in try? row.decode(as: WorkspaceFileEntry.self) }
+    }
+
+    /// `pluginManager/listBundles` (read-only): installed bundle rows.
+    ///
+    /// Kept as raw JSON because the Settings screen only lists them; the Host
+    /// owns the shape and may extend it.
+    public func listPluginBundles() async throws -> [JSONValue] {
+        let value = try await call(SessionApi.pluginManagerListBundles, [:])
+        if let bundles = value.array("bundles") {
+            return bundles
+        }
+        return value.arrayValue ?? []
     }
 
     // MARK: Uploads

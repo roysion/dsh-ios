@@ -329,8 +329,8 @@ public final class HostSession: ObservableObject, Identifiable, RpcTransport {
     }
 
     private func applyEmit(_ value: JSONValue) {
-        guard let name = value.string("event") else { return }
-        let args = value.array("args") ?? []
+        guard let name = HostEmit.name(value) else { return }
+        let args = HostEmit.arguments(value)
         switch name {
         case "api-session/added":
             guard let first = args.first,

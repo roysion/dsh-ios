@@ -235,6 +235,30 @@ struct SessionLogEvent: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Tolerant decoding of an `$events` `emit` item.
+///
+/// The Dart reference sends `{"type":"emit","event":"<name>","args":[…]}` while
+/// CONTRACT §5.2 sketches `event` as an object. Both shapes are accepted: the
+/// name is the string `event` or `event.type`, and the arguments are `args`,
+/// else the object's remaining members in sorted key order.
+enum HostEmit {
+    static func name(_ value: JSONValue) -> String? {
+        if let name = value.string("event"), !name.isEmpty { return name }
+        if let nested = value["event"]?.objectValue, let name = nested["type"]?.stringValue, !name.isEmpty {
+            return name
+        }
+        return nil
+    }
+
+    static func arguments(_ value: JSONValue) -> [JSONValue] {
+        if let args = value.array("args") { return args }
+        if let nested = value["event"]?.objectValue {
+            return nested.sortedMembers.filter { $0.key != "type" }.map { $0.value }
+        }
+        return []
+    }
+}
+
 // MARK: - ChatModel protocol (CONTRACT §6)
 
 /// The frozen chat interface: the UI renders these arrays and calls these
@@ -510,8 +534,8 @@ public final class HostChatModel: ObservableObject, ChatModel {
     }
 
     private func applyEmit(_ value: JSONValue) {
-        guard let name = value.string("event") else { return }
-        let args = value.array("args") ?? []
+        guard let name = HostEmit.name(value) else { return }
+        let args = HostEmit.arguments(value)
         switch name {
         case "api-session/status":
             guard let identifier = args.first?.stringValue, identifier == sessionId,
@@ -1228,7 +1252,7 @@ public final class HostStore: ObservableObject {
     private var chatModels: [String: HostChatModel] = [:]
     private var healthByHost: [String: HostHealth] = [:]
     private var lastSeenByHost: [String: Date] = [:]
-    private var sessionSubscriptions: [AnyCancellable] = []
+    private var sessionSubscriptions: [String: AnyCancellable] = [:]
 
     public init(
         credentials: any CredentialStoring = KeychainStore(),
@@ -1337,6 +1361,7 @@ public final class HostStore: ObservableObject {
             live.disconnect()
         }
         sessionsByHost.removeValue(forKey: host.id)
+        sessionSubscriptions.removeValue(forKey: host.id)
         chatModels = chatModels.filter { !$0.key.hasPrefix(host.id + HostStore.chatKeySeparator) }
         if let url = URL(string: host.id) {
             do {
@@ -1374,6 +1399,7 @@ public final class HostStore: ObservableObject {
             live.disconnect()
         }
         sessionsByHost.removeValue(forKey: host.id)
+        sessionSubscriptions.removeValue(forKey: host.id)
         if let index = hosts.firstIndex(where: { $0.id == host.id }) {
             hosts[index] = HostRef(kind: .manual, id: hosts[index].id, name: hosts[index].name)
         }
@@ -1439,6 +1465,7 @@ public final class HostStore: ObservableObject {
             // The old session (if any) held an outdated credential.
             sessionsByHost[host.id]?.disconnect()
             sessionsByHost.removeValue(forKey: host.id)
+            sessionSubscriptions.removeValue(forKey: host.id)
             await refreshHealth(host)
             activeHost = hosts.first { $0.id == host.id } ?? host
             persist()
@@ -1488,10 +1515,9 @@ public final class HostStore: ObservableObject {
         if let existing = sessionsByHost[host.id] { return existing }
         let created = HostSession(host: host, credential: credential(for: host))
         sessionsByHost[host.id] = created
-        let subscription = created.objectWillChange.sink { [weak self] _ in
+        sessionSubscriptions[host.id] = created.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        sessionSubscriptions.append(subscription)
         return created
     }
 

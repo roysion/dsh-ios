@@ -698,9 +698,11 @@ final class UpdateChecker: ObservableObject {
     func clearSkip() {
         skippedVersion = nil
         defaults.removeObject(forKey: UpdateFeed.DefaultsKey.skippedVersion)
-        if let release = latestRelease, !isSkipped(release) {
-            phase = .available(release)
-        }
+        // Never step on a transfer or a verified file.
+        if case .downloading = phase { return }
+        if case .ready = phase { return }
+        guard let release = latestRelease, !isSkipped(release) else { return }
+        phase = .available(release)
     }
 
     // MARK: Download-phase transitions (driven by `UpdateCoordinator`)

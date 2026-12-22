@@ -113,6 +113,7 @@ export function createTrustedHostsAdapter(ctx, logger) {
      */
     apply(authorities) {
       if (live === undefined) {
+        if (authorities.length === 0) return { applied: false, restartRequired: false }
         logger?.warn?.(
           'ios-access: connection.trustedHosts is not reachable at runtime; '
           + `add ${authorities.join(', ') || '(nothing)'} to the connection row and restart DSH`,
@@ -191,7 +192,12 @@ export function createNetworkController({
 
   const mdnsState = () => {
     const capabilityNow = detectCapability()
-    const selected = config.mdns.enabled && profile.mode !== 'reverse-proxy'
+    const blocked = profile.mode === 'reverse-proxy'
+      ? 'reverse-proxy mode has no LAN address to advertise; the phone uses the public origin'
+      : profile.loopback
+        ? 'the loopback profile has no address a phone could reach; select a LAN or overlay address'
+        : undefined
+    const selected = config.mdns.enabled && blocked === undefined
     return {
       enabled: config.mdns.enabled,
       selected,
@@ -200,11 +206,7 @@ export function createNetworkController({
       provider: capabilityNow.provider,
       label: hostLabel(),
       hostname: capabilityNow.hostname,
-      reason: publisher !== undefined
-        ? undefined
-        : (profile.mode === 'reverse-proxy' && config.mdns.enabled
-            ? 'reverse-proxy mode has no LAN address to advertise; the phone uses the public origin'
-            : capabilityNow.reason),
+      reason: publisher !== undefined ? undefined : (blocked ?? capabilityNow.reason),
     }
   }
 
@@ -228,7 +230,7 @@ export function createNetworkController({
 
   const startMdns = async () => {
     await stopMdns()
-    if (!config.mdns.enabled || profile.mode === 'reverse-proxy') return
+    if (!config.mdns.enabled || profile.mode === 'reverse-proxy' || profile.loopback) return
     const capabilityNow = detectCapability()
     if (!capabilityNow.available || capabilityNow.provider === null) return
     const address = profile.bindAddress
@@ -258,15 +260,17 @@ export function createNetworkController({
   const trustedHostsState = () => {
     const adapter = app.trustedHosts
     const required = [...profile.authorities]
-    const applied = adapter?.live === true
+    const live = adapter?.current?.() ?? []
+    const applied = required.every((entry) => live.includes(entry))
+    const restartRequired = required.length > 0 && !applied
     return {
       required,
       applied,
-      restartRequired: !applied,
-      live: adapter?.current?.() ?? [],
-      note: applied
-        ? undefined
-        : 'DSH reads connection.trustedHosts at load; add the required authorities to that row and restart DSH',
+      restartRequired,
+      live,
+      note: restartRequired
+        ? 'DSH reads connection.trustedHosts at load; add the required authorities to that row and restart DSH'
+        : undefined,
     }
   }
 
@@ -302,6 +306,9 @@ export function createNetworkController({
    * @returns {Promise<object>} the new network state.
    */
   const select = async (body) => {
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      throw Object.assign(new Error('the selection must be a JSON object'), { code: 'BAD_REQUEST' })
+    }
     const mode = body.mode === undefined ? profile.mode : body.mode
     const available = candidates()
     let bindAddress = body.bindAddress
@@ -321,8 +328,10 @@ export function createNetworkController({
     }
     const candidate = available.find((entry) => entry.address === bindAddress)
     let publicOrigin = body.publicOrigin
-    if (publicOrigin === undefined && mode === 'reverse-proxy') publicOrigin = profile.publicOrigin
-    if (mode !== 'reverse-proxy') publicOrigin = null
+    if (publicOrigin === undefined) {
+      // Carrying the current origin forward lets a caller change only the mode.
+      publicOrigin = mode === 'reverse-proxy' ? profile.publicOrigin : null
+    }
     let next = resolveProfile({
       mode,
       bindAddress,
@@ -330,6 +339,7 @@ export function createNetworkController({
       publicOrigin,
       tls: config.tls,
       kind: candidate?.kind,
+      trustedAuthority: config.profile.pairAuthority,
     })
     const previous = profile
     let bound = { host: next.bindAddress, port: port() }
@@ -357,6 +367,7 @@ export function createNetworkController({
         publicOrigin,
         tls: config.tls,
         kind: candidate?.kind,
+        trustedAuthority: config.profile.pairAuthority,
       })
     }
     profile = next

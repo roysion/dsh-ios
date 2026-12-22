@@ -43,6 +43,7 @@ struct ShareItem: Identifiable, Equatable {
 /// iPad: a popover needs an anchor or UIKit throws, so the controller's own view
 /// is used as the source rect. The update flow presents this in a sheet, which
 /// is a form sheet on iPad — the anchor is a safety net for any other caller.
+@MainActor
 struct ShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
     var onComplete: (() -> Void)?
@@ -87,6 +88,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 /// `UIActivityViewController` is the right tool for a fresh share; this one is
 /// the "the file is already on disk, let me hand it to a signing app or Files"
 /// path.
+@MainActor
 struct DocumentInteractionPresenter: UIViewControllerRepresentable {
     let url: URL
     var onDismiss: (() -> Void)?
@@ -148,6 +150,7 @@ final class DocumentInteractionHostController: UIViewController, UIDocumentInter
 ///    app after the share sheet was dismissed;
 /// 2. present `UIDocumentInteractionController`'s options menu from the top view
 ///    controller, where "存储到“文件”" and third-party signing apps appear.
+@MainActor
 enum FilesPresenter {
     /// Controllers are not retained by UIKit; keep the newest one alive while
     /// its menu is up.
@@ -155,7 +158,6 @@ enum FilesPresenter {
 
     /// Returns the Files-visible copy of `url` (or `nil` when there is no window).
     @discardableResult
-    @MainActor
     static func reveal(_ url: URL) -> URL? {
         let exportURL = (try? UpdateFileStore.exportToDocuments(url)) ?? url
         guard let presenter = topViewController() else { return exportURL }
@@ -176,7 +178,6 @@ enum FilesPresenter {
     }
 
     /// The controller currently on top of everything (sheet, alert, …).
-    @MainActor
     static func topViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first

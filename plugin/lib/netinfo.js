@@ -231,11 +231,22 @@ export function candidateLabel(kind, address, interfaceName) {
  * @returns {{address: string, family: 4|6, interface: string, kind: string, label: string}[]} candidates,
  *   ordered by kind preference and then by address, without duplicates.
  */
-export function enumerateCandidates({ interfaces = networkInterfaces() } = {}) {
+export function enumerateCandidates({ interfaces } = {}) {
   /** @type {{address: string, family: 4|6, interface: string, kind: string, label: string}[]} */
   const candidates = []
   const seen = new Set()
-  for (const [interfaceName, entries] of Object.entries(interfaces ?? {})) {
+  let table = interfaces
+  if (table === undefined) {
+    // libuv throws ERR_SYSTEM_ERROR on some NAS kernels (a failed
+    // `uv_interface_addresses`); an empty inventory is a better answer than
+    // failing the management route that reports it.
+    try {
+      table = networkInterfaces()
+    } catch {
+      table = {}
+    }
+  }
+  for (const [interfaceName, entries] of Object.entries(table ?? {})) {
     for (const entry of entries ?? []) {
       if (entry === undefined || entry === null || entry.internal === true) continue
       const family = normalizeFamily(entry.family)

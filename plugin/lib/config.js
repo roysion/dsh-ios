@@ -190,6 +190,9 @@ export function resolveConfig(raw) {
       listenPort,
       publicOrigin: config.publicOrigin ?? null,
       tls,
+      // `trustedAuthorities[0]` stays a pairing-origin override in both
+      // spellings, so resolving an already-resolved config is idempotent.
+      trustedAuthority: trustedAuthorities[0],
     })
     resolvedListenHost = profile.bindAddress
   } else {

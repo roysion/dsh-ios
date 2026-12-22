@@ -217,7 +217,10 @@ cancel pairing.
   provider and the reason discovery is off instead of guessing.
 - **Unverified at runtime.** The browser rendering of the settings page and the
   `/connect` exchange against a live DSH were not exercised here; see the test
-  suite for what is verified.
+  suite for what is verified. The same holds for a real Avahi/Bonjour
+  publication, Windows/DSM/fnOS firewalls, Docker networking modes, macOS Local
+  Network permission, Tailscale/ZeroTier transports and certificates; the
+  platform procedures are documented in `docs/NETWORKING.md`.
 
 ## Coexistence
 

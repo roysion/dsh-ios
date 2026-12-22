@@ -100,13 +100,20 @@ struct ChatView: View {
             }
         }
         .background(DshColor.canvas)
-        .navigationTitle("")
+        .navigationTitle(displayTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { toolbarItems }
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                overflowMenu
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            headerStrip
+        }
         .task { await firstAppearance() }
         .onChange(of: composerFocused) { focused in
             // The keyboard covers the tail; re-stick so the newest line stays visible.
-            if focused { scrollRequests += 1 }
+            if focused { requestPin() }
         }
     }
 
@@ -397,68 +404,80 @@ struct ChatView: View {
         }
     }
 
-    // MARK: Toolbar
+    // MARK: Header
 
-    @ToolbarContentBuilder
-    private var toolbarItems: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            VStack(spacing: 1) {
-                HStack(spacing: DshSpacing.xs) {
-                    Text(displayTitle)
-                        .font(DshFont.headline)
-                        .foregroundColor(DshColor.text)
+    /// The strip under the navigation bar: connection state, the host it belongs
+    /// to, and the model in use.
+    ///
+    /// The session title is the navigation title (so it keeps the system's
+    /// Dynamic Type behaviour), and `ViewThatFits` drops the host chip and the
+    /// model name at large text sizes rather than truncating the connection
+    /// state — that part must always be readable.
+    private var headerStrip: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DshSpacing.s) {
+                StatusDot(tone: statusTone, size: 7)
+                Text(statusLabel)
+                    .font(DshFont.caption)
+                    .foregroundColor(DshColor.textSecondary)
+                    .lineLimit(1)
+                DshBadge(text: host.displayName, tone: DshColor.textSecondary)
+                if let modelName = model.selectedModel?.model, !modelName.isEmpty {
+                    Text(modelName)
+                        .font(DshFont.monoCaption2)
+                        .foregroundColor(DshColor.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    DshBadge(text: host.displayName, tone: DshColor.textSecondary)
                 }
-                HStack(spacing: DshSpacing.xs) {
-                    StatusDot(tone: statusTone, size: 6)
-                    Text(statusLabel)
-                        .font(DshFont.caption2)
-                        .foregroundColor(DshColor.textSecondary)
-                        .lineLimit(1)
-                    if let modelName = model.selectedModel?.model, !modelName.isEmpty {
-                        Text("· \(modelName)")
-                            .font(DshFont.caption2)
-                            .foregroundColor(DshColor.textTertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
+                Spacer(minLength: 0)
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(displayTitle)，\(host.displayName)，\(statusLabel)")
-            .accessibilityAddTraits(.isHeader)
+            HStack(spacing: DshSpacing.s) {
+                StatusDot(tone: statusTone, size: 7)
+                Text(statusLabel)
+                    .font(DshFont.caption)
+                    .foregroundColor(DshColor.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
         }
+        .padding(.horizontal, DshSpacing.l)
+        .padding(.vertical, DshSpacing.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DshColor.canvas)
+        .overlay(alignment: .bottom) {
+            DshColor.hairline.frame(height: DshMetrics.hairline)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(host.displayName)，\(statusLabel)")
+    }
 
-        ToolbarItem(placement: .navigationBarTrailing) {
-            Menu {
-                Button {
-                    Task { await model.reload() }
-                } label: {
-                    Label("重新加载", systemImage: "arrow.clockwise")
-                }
-                Button {
-                    scrollRequests += 1
-                } label: {
-                    Label("跳到最新", systemImage: "arrow.down.to.line")
-                }
-                Button {
-                    UIPasteboard.general.string = sessionId
-                } label: {
-                    Label("复制会话 ID", systemImage: "number")
-                }
-                Divider()
-                NavigationLink(value: AppRoute.settings(host)) {
-                    Label("主机设置", systemImage: "gearshape")
-                }
+    private var overflowMenu: some View {
+        Menu {
+            Button {
+                Task { await model.reload() }
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(DshFont.body)
-                    .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
+                Label("重新加载", systemImage: "arrow.clockwise")
             }
-            .accessibilityLabel("更多操作")
+            Button {
+                requestPin()
+            } label: {
+                Label("跳到最新", systemImage: "arrow.down.to.line")
+            }
+            Button {
+                UIPasteboard.general.string = sessionId
+            } label: {
+                Label("复制会话 ID", systemImage: "number")
+            }
+            Divider()
+            NavigationLink(value: AppRoute.settings(host)) {
+                Label("主机设置", systemImage: "gearshape")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(DshFont.body)
+                .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
         }
+        .accessibilityLabel("更多操作")
     }
 
     // MARK: Unauthorized state
@@ -565,6 +584,13 @@ struct ChatView: View {
         scrollToBottom(proxy: proxy, animated: true)
     }
 
+    /// Re-enables tail-following and asks the transcript to scroll there on the
+    /// next change (used when this view, not the reader, has to move).
+    private func requestPin() {
+        isAtBottom = true
+        scrollRequests += 1
+    }
+
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
         let scroll = { proxy.scrollTo(ChatScroll.bottomAnchor, anchor: .bottom) }
         if animated && !reduceMotion {
@@ -585,7 +611,7 @@ struct ChatView: View {
             loadFailure = DshError.normalize(error)
         }
         await applyDefaultSelectionIfNeeded()
-        scrollRequests += 1
+        requestPin()
     }
 
     /// The app-level default model (chosen in Settings) is a *preference*: it is
@@ -614,9 +640,16 @@ struct ChatView: View {
         Task {
             do {
                 try await model.send(text: text, attachments: attachments)
-                draft = ""
-                model.clearAttachments()
-                scrollRequests += 1
+                // Only clear what was actually sent: the user may have started
+                // typing the next message while the prompt was in flight.
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                    draft = ""
+                }
+                // Drop exactly what went out; anything queued mid-flight stays.
+                for attachment in attachments {
+                    model.removeAttachment(id: attachment.id)
+                }
+                requestPin()
             } catch {
                 sendFailure = DshError.normalize(error)
             }
@@ -640,7 +673,7 @@ struct ChatView: View {
                 } catch {
                     loadFailure = DshError.normalize(error)
                 }
-                scrollRequests += 1
+                requestPin()
             }
         } else {
             Task { await model.reload() }
@@ -689,14 +722,30 @@ private struct ChatStreamingText: View {
         return String(text.prefix(max(0, shown)))
     }
 
+    /// Paced redraws re-parse Markdown, which is cheap for a paragraph and not
+    /// cheap for a very long reply; past this length the live draft is drawn as
+    /// plain body text and the finished message is rendered as Markdown once.
+    /// The threshold is a UI cost choice, not a product limit.
+    private var usesPlainText: Bool { text.count > 4_000 }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DshSpacing.xs) {
-            MarkdownText(text: visible, isSelectable: false)
-                .overlay(alignment: .bottomLeading) {
-                    if isStreaming && !reduceMotion {
-                        tailCursor
-                    }
+            Group {
+                if usesPlainText {
+                    Text(visible)
+                        .font(DshFont.body)
+                        .foregroundColor(DshColor.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    MarkdownText(text: visible, isSelectable: false)
                 }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if isStreaming && !reduceMotion {
+                    tailCursor
+                }
+            }
             if isStreaming {
                 Text("正在生成")
                     .font(DshFont.caption2)
@@ -708,10 +757,13 @@ private struct ChatStreamingText: View {
         .accessibilityLabel(isStreaming ? "助手回复，正在生成" : "助手回复")
         .onReceive(ticker) { _ in advance() }
         .onAppear {
-            // A finished reply (or Reduce Motion) is shown in full at once; a
-            // live draft catches up through `advance()`.
+            // A finished reply (or Reduce Motion) is shown in full at once. A
+            // live draft starts just behind its tail, so scrolling the row out
+            // of view and back does not replay the whole reply.
             if !isStreaming || reduceMotion {
                 shown = text.count
+            } else {
+                shown = max(0, text.count - 120)
             }
         }
         .onChange(of: isStreaming) { streaming in
@@ -847,7 +899,9 @@ private struct ChatAssistantMessage: View {
             }
 
             if item.streaming {
-                ChatStreamingText(text: bodyText, isStreaming: true)
+                if !bodyText.isEmpty {
+                    ChatStreamingText(text: bodyText, isStreaming: true)
+                }
             } else if !bodyText.isEmpty {
                 MarkdownText(text: bodyText, isSelectable: true)
                     .opacity(item.interrupted ? 0.85 : 1)

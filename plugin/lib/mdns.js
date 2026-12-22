@@ -653,7 +653,19 @@ function createEmbeddedResponder({ advertisement, interfaces, logger, createSock
       socket = createSocket('udp4')
       socket.on?.('error', (error) => logger?.warn?.('ios-access: mDNS socket failed', error))
       socket.on?.('message', (message) => { onMessage(Buffer.from(message)) })
-      await bindSocket(socket, MDNS_PORT, '0.0.0.0')
+      try {
+        await bindSocket(socket, MDNS_PORT, '0.0.0.0')
+      } catch (error) {
+        // Port 5353 belongs to another responder (avahi-daemon, mDNSResponder,
+        // another DSH): release the socket and report why discovery is off.
+        try {
+          socket.close()
+        } catch {
+          // Already closed.
+        }
+        socket = undefined
+        throw error
+      }
       for (const target of targets) {
         try {
           socket.addMembership?.(MDNS_ADDRESS, target.address)

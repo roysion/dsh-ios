@@ -111,7 +111,7 @@ export async function handleManagement(app, req, res, peer) {
           mode: app.network.profile.mode,
           bindAddress: app.network.profile.bindAddress,
           publicOrigin: app.network.profile.publicOrigin,
-          lanMode: app.config.lanMode,
+          lanMode: app.network.profile.mode === 'lan' && !app.network.profile.loopback,
           origin: app.network.origin(),
           pairOrigin: app.network.pairOrigin(),
           tls: app.config.tls.mode,
