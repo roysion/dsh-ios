@@ -5,7 +5,7 @@
     - id: ios-access-settings
       name: dsh-ios-access
       config:
-        stateDir: !!js `dshHomePath('ios-access')`
+        stateDir: !!js dshHomePath('ios-access')
         listenHost: 127.0.0.1
         listenPort: 3445
         # Discovery (CONTRACT.md §8). The reachability profile itself is chosen
