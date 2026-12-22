@@ -38,7 +38,10 @@ real DSH instance or in CI, not merely written.
 - [x] Reconnect with 0.5/1/2/4/8/10 s backoff and 50–100 % jitter; `$events` reopened per generation.
 - [x] In-app update: GitHub release check, progress download, SHA256 verification, automatic share sheet, Files fallback.
 - [x] Settings: connection, identity, models, appearance, diagnostics, update, about.
-- [x] `ios/DshIOSTests/` (7 files) — written, **not executed** (no Swift toolchain on the build host).
+- [x] `ios/DshIOSTests/` (7 files, 63 test methods) — executed on an iPhone
+  simulator by `ios-tests.yml`: **63 tests, 0 failures**. The build host has no
+  Swift toolchain, so the tests are run by GitHub's free macOS runners; see the
+  Phase 5 ledger for the two failures the first real run exposed.
 
 ## Phase 4 — Hardening and release
 
@@ -47,6 +50,9 @@ real DSH instance or in CI, not merely written.
 - [x] `GET /api/ios-access/devices` returns honest, untruncated counts (verified at 8 devices).
 - [x] Docs pass: limits, troubleshooting, enterprise-cert warning.
 - [x] `v0.1.0` released: `DshIOS-unsigned.ipa` (1,813,327 bytes) + `SHA256SUMS`, CI asserting "unsigned" and the `Info.plist` contract.
+- [x] `v0.1.1` released: `DshIOS-unsigned.ipa` (1,817,790 bytes) + `SHA256SUMS`;
+  the in-app update checker resolves it through `releases/latest` and the asset
+  digest matches the published checksum.
 - [ ] Plugin published to npm (`plugin-publish.yml` needs an `NPM_TOKEN`).
 
 ## Phase 5 — Verification ledger
@@ -66,6 +72,27 @@ Measured with `tools/probe-client.mjs` against a real DSH instance
 | `WS /api/remote.mux` + `$events` | first item `value` = `{type:"ready",clientId,host}` |
 | `POST /api/ios-access/devices/revoke` | `200`; the revoked device then gets `401` |
 | Three plugins in one profile (`dsh-mobile`, `dsh-go-bridge`, `ios-access`) | all routes registered, no duplicate-path/parse/port error — `docs/COEXISTENCE.md` |
+| `ios-tests.yml` — `xcodebuild test` on an iPhone simulator | **63 tests, 0 failures** (`Executed 63 tests, with 0 failures`) |
+
+The first real simulator run (run `50985044308`) failed two assertions, both of
+which were test bugs rather than product bugs:
+
+| Failing assertion | Cause | Fix |
+|---|---|---|
+| `MuxFrameTests` — raw text contains `"endpoint":"session/follow"` | `JSONEncoder` escapes `/` as `\/`, so the encoded bytes differ while the JSON value is identical | compare the decoded value instead of the raw text |
+| `TranscriptTests` — `XCTAssertFalse(isStreaming)` after a durable `assistant/message` | the turn is still open at that point; `isStreaming` is cleared by `turn/end`, not by a committed message | assert `isStreaming` stays true, with the reason in the test |
+
+The same commit also resolved a Swift 6 concurrency diagnostic the Linux
+type-check surfaced: the `@Sendable` loss handlers in `HostSession` resolved
+their `weak self` *inside* the `Task` hop, which is a capture of a mutable
+binding in concurrently-executing code; the weak reference is now resolved
+before the hop.
+
+Because no Swift toolchain exists on the build host, the Core layer is also
+type-checked and its tests executed off-device against a Linux Swift 5.9
+toolchain with small stand-ins for `Combine`, `Security`, `CryptoKit` and
+`XCTest` (13 sources + 7 test files, 0 type errors). That harness is a local
+development aid only — `ios-tests.yml` on macOS remains the authoritative gate.
 
 Not yet verified, and why:
 
