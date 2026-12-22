@@ -38,21 +38,12 @@ targets:
         # this client needs neither: it reaches DSH over the plugin's own
         # listener and bearer token, not via APNs or a shared container.
         CODE_SIGN_ENTITLEMENTS: ""
-    info:
-      path: DshIOS/Info.plist
-      properties:
-        CFBundleDisplayName: DshIOS
-        CFBundleURLTypes:
-          - CFBundleURLName: dev.dshios.pair
-            CFBundleURLSchemes:
-              - dshios
-        UILaunchScreen: {}
-        UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: false
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
+    # No `info:` block on purpose: XcodeGen would regenerate the committed
+    # Info.plist from these properties and drop keys it does not know
+    # (UIFileSharingEnabled, ITSAppUsesNonExemptEncryption, the scene manifest
+    # details). INFOPLIST_FILE plus GENERATE_INFOPLIST_FILE=NO keeps the
+    # reviewed file as the single source of truth, and $(MARKETING_VERSION)
+    # / $(CURRENT_PROJECT_VERSION) inside it pick up the CI tag.
   DshIOSTests:
     type: bundle.unit-test
     platform: iOS
