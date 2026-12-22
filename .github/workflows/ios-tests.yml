@@ -1,0 +1,112 @@
+name: iOS unit tests
+
+# The app compiles in `ios-ipa.yml`, but a build proves nothing about behaviour.
+# This workflow actually runs the XCTest bundle on a simulator, which is the only
+# way to exercise the transport, transcript and update-checker logic without a
+# physical iPhone. It is also what keeps the Core layer honest as the wire format
+# is refined.
+on:
+  push:
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-tests.yml"
+  pull_request:
+    paths:
+      - "ios/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ios-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: XCTest on simulator
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          PINNED="/Applications/Xcode_26.6.app"
+          if [ -d "$PINNED" ]; then
+            sudo xcode-select -s "$PINNED"
+          else
+            echo "::warning::Pinned Xcode 26.6 not present; using the image default"
+            ls -d /Applications/Xcode*.app
+          fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Pick a simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available --json | python3 -c '
+import json, sys
+data = json.load(sys.stdin)["devices"]
+for runtime in sorted(data, reverse=True):
+    if "iOS" not in runtime:
+        continue
+    for device in data[runtime]:
+        if device.get("isAvailable") and device["name"].startswith("iPhone"):
+            print(device["udid"])
+            raise SystemExit(0)
+raise SystemExit("no available iPhone simulator")
+')
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          echo "using simulator $UDID"
+
+      - name: Run tests
+        working-directory: ios
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project DshIOS.xcodeproj \
+            -scheme DshIOS \
+            -destination "id=$UDID" \
+            -derivedDataPath build \
+            -resultBundlePath build/Tests.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            | tee test.log
+
+      - name: Summarise failures
+        if: failure()
+        run: |
+          set -euo pipefail
+          grep -E "(error:|failed|XCTAssert)" test.log | head -80 || true
+          echo "---- failing test names ----"
+          grep -Eo "Test Case '-\[[A-Za-z0-9_.]+ [A-Za-z0-9_]+\]' failed" test.log | sort -u || true
+
+      - name: Upload result bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-tests-xcresult
+          path: ios/build/Tests.xcresult
+          retention-days: 7
+          if-no-files-found: ignore

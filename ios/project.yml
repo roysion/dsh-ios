@@ -55,3 +55,18 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.dshios.client.tests
         GENERATE_INFOPLIST_FILE: "YES"
+
+# An explicit shared scheme so `xcodebuild test` can find the unit-test bundle.
+# Xcode's auto-created scheme is not guaranteed to include the test target.
+schemes:
+  DshIOS:
+    build:
+      targets:
+        DshIOS: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - DshIOSTests
