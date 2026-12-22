@@ -105,6 +105,9 @@ struct SessionListView: View {
     @State private var createdSessionId: String?
     @State private var isCreating = false
     @State private var actionErrorMessage: String?
+    /// The host's local remark (the Host never sees it).
+    @State private var isRenamingHost = false
+    @State private var hostRenameText = ""
 
     init(host: HostRef, store: HostStore) {
         self.host = host
@@ -114,7 +117,7 @@ struct SessionListView: View {
 
     var body: some View {
         content
-            .navigationTitle(host.displayName)
+            .navigationTitle(currentHost.displayName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -145,6 +148,13 @@ struct SessionListView: View {
                 TextField("会话名称", text: $renameText)
                 Button("取消", role: .cancel) { renamingSession = nil }
                 Button("保存") { commitRename() }
+            }
+            .alert("备注主机名", isPresented: $isRenamingHost) {
+                TextField("主机名称", text: $hostRenameText)
+                Button("取消", role: .cancel) {}
+                Button("保存") { commitHostRename() }
+            } message: {
+                Text("只改本机上的显示名，主机本身看不到。")
             }
             .confirmationDialog("归档会话？", isPresented: archivingBinding, titleVisibility: .visible) {
                 Button(archivingSession?.running == true ? "停止并归档" : "归档") { commitArchive() }
@@ -411,6 +421,12 @@ struct SessionListView: View {
             } label: {
                 Label("重新连接", systemImage: "antenna.radiowaves.left.and.right")
             }
+            Button {
+                hostRenameText = currentHost.name ?? ""
+                isRenamingHost = true
+            } label: {
+                Label("备注主机名", systemImage: "pencil")
+            }
             Divider()
             NavigationLink(value: AppRoute.settings(host)) {
                 Label("主机设置", systemImage: "gearshape")
@@ -424,6 +440,25 @@ struct SessionListView: View {
     }
 
     // MARK: Derived
+
+    /// The store's current copy of this host. The screen is pushed with a `HostRef`
+    /// value, so without this a remark would not show until the screen was left and
+    /// opened again.
+    private var currentHost: HostRef {
+        store.hosts.first(where: { $0.id == host.id }) ?? host
+    }
+
+    private func commitHostRename() {
+        let name = hostRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        Task {
+            do {
+                try await store.rename(host, to: name)
+            } catch {
+                actionErrorMessage = DshError.normalize(error).userMessage
+            }
+        }
+    }
 
     /// The grouped list DSH shows: one section per workspace in the Host's order,
     /// then the ungrouped bucket. Until the first `workspace/follow` baseline
@@ -702,4 +737,3 @@ struct SessionListView: View {
         )
     }
 }
-

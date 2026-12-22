@@ -37,6 +37,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.dshios.client
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: DshIOS/Info.plist
+        # The app icon lives in DshIOS/Assets.xcassets/AppIcon.appiconset. Pinned
+        # rather than left to the preset default, so a deleted setting cannot ship
+        # a build with the blank icon Xcode uses when this is empty.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # No capabilities, no entitlements. A free Apple ID / personal team
         # cannot reliably carry push notifications (APNs) or App Groups, and
         # this client needs neither: it reaches DSH over the plugin's own

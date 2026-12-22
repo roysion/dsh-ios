@@ -483,10 +483,17 @@ public final class HostChatModel: ObservableObject, ChatModel {
         guard eventTask == nil else { return }
         let stream = session.events
         eventTask = Task { [weak self] in
+            var applied = 0
             for await event in stream {
                 guard let self else { return }
                 self.apply(event)
                 if Task.isCancelled { return }
+                // A buffered burst — a reconnect replays `$events` — would
+                // otherwise be consumed without a single suspension point, so the
+                // main actor never got the chance to draw and the app looked
+                // frozen until the burst ended.
+                applied += 1
+                if applied % 16 == 0 { await Task.yield() }
             }
         }
     }
@@ -621,6 +628,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 ])]
                 let stream = session.openStream(method: SessionApi.sessionFollow, args: args)
                 var receivedSnapshot = false
+                var applied = 0
                 do {
                     for try await frame in stream {
                         if Task.isCancelled { return }
@@ -632,6 +640,10 @@ public final class HostChatModel: ObservableObject, ChatModel {
                             failures = 0
                         }
                         self.apply(followFrame: frame)
+                        // Same reason as `$events`: keep the main actor schedulable
+                        // while a snapshot or a burst of frames is drained.
+                        applied += 1
+                        if applied % 16 == 0 { await Task.yield() }
                     }
                     // A clean end of `session/follow`: reopen shortly.
                     try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1082,6 +1094,23 @@ public final class HostChatModel: ObservableObject, ChatModel {
     /// Sends the currently queued text (empty) and attachments.
     public func send() async throws {
         try await send(text: "", attachments: attachments)
+    }
+
+    /// Unlocks the composer after a send that never came back.
+    ///
+    /// `isSending` is normally cleared by `defer` inside `send(text:attachments:)`,
+    /// but that only runs when the await returns. A dead mux — a socket that looks
+    /// open but never answers `session/prompt` — left `isSending` true with no way
+    /// out short of force-quitting the app; the field report read "after sending,
+    /// the screen is frozen, taps do nothing". The composer watchdog calls this so
+    /// the failure becomes an ordinary error the banner can retry.
+    public func abortStuckSend() {
+        guard isSending else { return }
+        isSending = false
+        pendingPromptRequestId = nil
+        lastError = DshError(
+            code: "send/timeout",
+            message: "发送没有回应，已解锁输入框。可以重试；若反复出现，请检查主机上的 DSH 是否还在运行。")
     }
 
     private func promptContent(for attachments: [ChatAttachment]) async throws -> [PromptContent] {

@@ -50,6 +50,11 @@ private enum ChatScroll {
     static let bottomAnchor = "dsh.chat.bottom"
     /// How close to the bottom still counts as "following the tail".
     static let followSlop: CGFloat = 56
+    /// Minimum gap between two non-animated tail follows. A streaming reply asks
+    /// to follow on every chunk; re-positioning the scroll view that often is
+    /// indistinguishable from following continuously and costs the main thread
+    /// far more than it is worth.
+    static let followInterval: TimeInterval = 0.08
 }
 
 /// How far the bottom anchor currently sits from the viewport's top edge.
@@ -74,6 +79,7 @@ struct ChatView: View {
     @ObservedObject var model: HostChatModel
 
     @EnvironmentObject private var router: AppRouter
+    @EnvironmentObject private var store: HostStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var draft = ""
@@ -87,6 +93,14 @@ struct ChatView: View {
     /// Bumped from outside the `ScrollViewReader` (keyboard, send) to ask it to
     /// re-stick to the tail; handlers that already hold the proxy scroll directly.
     @State private var scrollRequests = 0
+    /// Timestamp of the last non-animated tail follow (throttled by
+    /// `ChatScroll.followInterval`).
+    @State private var lastTailFollow: TimeInterval = 0
+    /// The composer's quick model switcher.
+    @State private var showsModelPicker = false
+    @State private var modelChoiceFailure: String?
+    @State private var isRenamingHost = false
+    @State private var hostRenameText = ""
     @FocusState private var composerFocused: Bool
 
     // MARK: Body
@@ -111,9 +125,39 @@ struct ChatView: View {
             headerStrip
         }
         .task { await firstAppearance() }
+        .task(id: isSubmitting) {
+            // Watchdog: `isSending`/`isSubmitting` are cleared when `send` returns,
+            // and a send that never returns used to disable the composer for good.
+            guard isSubmitting else { return }
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard isSubmitting else { return }
+            isSubmitting = false
+            model.abortStuckSend()
+        }
         .onChange(of: composerFocused) { focused in
             // The keyboard covers the tail; re-stick so the newest line stays visible.
             if focused { requestPin() }
+        }
+        .sheet(isPresented: $showsModelPicker) {
+            ChatModelPicker(
+                catalog: model.catalog,
+                current: model.selectedModel,
+                failure: modelChoiceFailure,
+                isBusy: model.isStreaming || model.isSending,
+                onChoose: { selection in
+                    Task { await chooseModel(selection) }
+                },
+                onReload: {
+                    Task { await model.loadModelCatalog() }
+                }
+            )
+        }
+        .alert("备注主机名", isPresented: $isRenamingHost) {
+            TextField("主机名称", text: $hostRenameText)
+            Button("取消", role: .cancel) {}
+            Button("保存") { commitHostRename() }
+        } message: {
+            Text("只改本机上的显示名，主机本身看不到。")
         }
     }
 
@@ -336,6 +380,10 @@ struct ChatView: View {
             if !model.attachments.isEmpty {
                 AttachmentStrip(attachments: $model.attachments, isEnabled: !model.isSending)
             }
+            HStack(spacing: DshSpacing.s) {
+                modelChip
+                Spacer(minLength: 0)
+            }
             composerBar
         }
         .padding(.horizontal, DshSpacing.l)
@@ -404,6 +452,84 @@ struct ChatView: View {
         }
     }
 
+    /// The quick model switcher: one chip above the field, so the model in use is
+    /// always visible and one tap away — without leaving the conversation for
+    /// Settings, which only holds the *preferred* model anyway.
+    private var modelChip: some View {
+        Button {
+            modelChoiceFailure = nil
+            showsModelPicker = true
+            Task { await model.loadModelCatalog() }
+        } label: {
+            HStack(spacing: DshSpacing.xxs) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 11, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text(modelLabel)
+                    .font(DshFont.caption)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundColor(model.isStreaming ? DshColor.textTertiary : DshColor.textSecondary)
+            .padding(.horizontal, DshSpacing.s)
+            .padding(.vertical, 4)
+            .background(DshColor.well)
+            .clipShape(Capsule(style: .continuous))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(DshColor.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换模型，当前 \(modelLabel)")
+        .accessibilityHint(model.isStreaming
+            ? "生成过程中不能切换，等这一轮结束"
+            : "打开模型列表")
+    }
+
+    /// What the chip says: the catalog's display name when known, the raw id
+    /// otherwise, and a plain "默认模型" while the session has no selection.
+    private var modelLabel: String {
+        guard let selection = model.selectedModel else { return "默认模型" }
+        if let info = model.catalog?.groups
+            .flatMap({ $0.models })
+            .first(where: { $0.provider == selection.provider && $0.id == selection.model }) {
+            return info.name
+        }
+        return selection.model
+    }
+
+    private func chooseModel(_ selection: ModelSelection) async {
+        modelChoiceFailure = nil
+        do {
+            try await model.selectModel(selection)
+            showsModelPicker = false
+        } catch {
+            modelChoiceFailure = DshError.normalize(error).userMessage
+        }
+    }
+
+    /// The store's current copy of this host, so a remark made here (or on the
+    /// sessions screen) shows up without leaving the conversation.
+    private var currentHost: HostRef {
+        store.hosts.first(where: { $0.id == host.id }) ?? host
+    }
+
+    private func commitHostRename() {
+        let name = hostRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        Task {
+            do {
+                try await store.rename(host, to: name)
+            } catch {
+                sendFailure = DshError.normalize(error)
+            }
+        }
+    }
+
     // MARK: Header
 
     /// The strip under the navigation bar: connection state, the host it belongs
@@ -421,7 +547,7 @@ struct ChatView: View {
                     .font(DshFont.caption)
                     .foregroundColor(DshColor.textSecondary)
                     .lineLimit(1)
-                DshBadge(text: host.displayName, tone: DshColor.textSecondary)
+                DshBadge(text: currentHost.displayName, tone: DshColor.textSecondary)
                 if let modelName = model.selectedModel?.model, !modelName.isEmpty {
                     Text(modelName)
                         .font(DshFont.monoCaption2)
@@ -448,7 +574,7 @@ struct ChatView: View {
             DshColor.hairline.frame(height: DshMetrics.hairline)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(host.displayName)，\(statusLabel)")
+        .accessibilityLabel("\(currentHost.displayName)，\(statusLabel)")
     }
 
     private var overflowMenu: some View {
@@ -467,6 +593,12 @@ struct ChatView: View {
                 UIPasteboard.general.string = sessionId
             } label: {
                 Label("复制会话 ID", systemImage: "number")
+            }
+            Button {
+                hostRenameText = currentHost.name ?? ""
+                isRenamingHost = true
+            } label: {
+                Label("备注主机名", systemImage: "pencil")
             }
             Divider()
             NavigationLink(value: AppRoute.settings(host)) {
@@ -576,6 +708,11 @@ struct ChatView: View {
     /// Follows the tail, but only while the user is already there.
     private func followTail(proxy: ScrollViewProxy, animated: Bool = true) {
         guard isAtBottom else { return }
+        if !animated {
+            let now = Date().timeIntervalSinceReferenceDate
+            guard now - lastTailFollow >= ChatScroll.followInterval else { return }
+            lastTailFollow = now
+        }
         scrollToBottom(proxy: proxy, animated: animated)
     }
 
@@ -610,6 +747,9 @@ struct ChatView: View {
         } catch {
             loadFailure = DshError.normalize(error)
         }
+        // The composer's model chip shows the catalog's display name rather than
+        // a raw id, so the catalog is read once the transcript is up.
+        await model.loadModelCatalog()
         await applyDefaultSelectionIfNeeded()
         requestPin()
     }
@@ -713,7 +853,7 @@ private struct ChatStreamingText: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown = 0
     @State private var cursorVisible = true
-    @State private var ticker = Timer.publish(every: 1.0 / 20.0, on: .main, in: .common).autoconnect()
+    @State private var ticker = Timer.publish(every: 1.0 / 10.0, on: .main, in: .common).autoconnect()
 
     private static let minimumStep = 2
 
@@ -726,7 +866,7 @@ private struct ChatStreamingText: View {
     /// cheap for a very long reply; past this length the live draft is drawn as
     /// plain body text and the finished message is rendered as Markdown once.
     /// The threshold is a UI cost choice, not a product limit.
-    private var usesPlainText: Bool { text.count > 4_000 }
+    private var usesPlainText: Bool { text.count > 2_000 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DshSpacing.xs) {
@@ -1335,5 +1475,195 @@ private struct ChatInlineWarning: View {
         .background(DshColor.well)
         .clipShape(RoundedRectangle(cornerRadius: DshRadius.m, style: .continuous))
         .accessibilityElement(children: .contain)
+    }
+}
+
+// MARK: - Model switcher
+
+/// The composer's quick model switcher.
+///
+/// It reads the live `models/catalog` grouped by provider and switches **this
+/// session** through `session/selectModel` — the selection the Host records and
+/// later restores for the session. The Settings screen keeps the client-wide
+/// *default* preference, which is a different thing; both can disagree, and that
+/// is intended.
+private struct ChatModelPicker: View {
+    let catalog: ModelCatalog?
+    let current: ModelSelection?
+    let failure: String?
+    let isBusy: Bool
+    let onChoose: (ModelSelection) -> Void
+    let onReload: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isBusy {
+                    Section {
+                        Label("正在生成回复，本轮结束后可以切换模型", systemImage: "hourglass")
+                            .font(DshFont.footnote)
+                            .foregroundColor(DshColor.textSecondary)
+                    }
+                }
+
+                if let failure, !failure.isEmpty {
+                    Section {
+                        Text(failure)
+                            .font(DshFont.footnote)
+                            .foregroundColor(DshColor.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if let current {
+                    Section {
+                        HStack(alignment: .top, spacing: DshSpacing.s) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("当前会话")
+                                    .font(DshFont.caption)
+                                    .foregroundColor(DshColor.textSecondary)
+                                Text("\(current.provider)/\(current.model)")
+                                    .font(DshFont.monoCaption)
+                                    .foregroundColor(DshColor.text)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                if let effort = current.reasoningEffort, !effort.isEmpty {
+                                    Text("推理强度 \(effort)")
+                                        .font(DshFont.caption2)
+                                        .foregroundColor(DshColor.textTertiary)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+
+                if let catalog, !catalog.groups.isEmpty {
+                    ForEach(catalog.groups) { group in
+                        Section {
+                            ForEach(group.models) { info in
+                                Button {
+                                    onChoose(selection(for: info))
+                                } label: {
+                                    row(info)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isBusy)
+                            }
+                        } header: {
+                            Text(group.name)
+                                .font(DshFont.caption)
+                                .foregroundColor(DshColor.textSecondary)
+                                .textCase(.uppercase)
+                        }
+                    }
+                } else {
+                    Section {
+                        HStack(spacing: DshSpacing.s) {
+                            if catalog == nil {
+                                ProgressView().scaleEffect(0.8)
+                            }
+                            Text(catalog == nil ? "正在读取主机的模型目录…" : "主机没有报告可选模型。")
+                                .font(DshFont.footnote)
+                                .foregroundColor(DshColor.textSecondary)
+                        }
+                    }
+                }
+
+                if let catalog, !catalog.failures.isEmpty {
+                    Section {
+                        ForEach(catalog.failures.keys.sorted(), id: \.self) { provider in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(provider)
+                                    .font(DshFont.monoCaption)
+                                    .foregroundColor(DshColor.text)
+                                Text(catalog.failures[provider] ?? "")
+                                    .font(DshFont.caption)
+                                    .foregroundColor(DshColor.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    } header: {
+                        Text("未就绪的渠道")
+                            .font(DshFont.caption)
+                            .foregroundColor(DshColor.textSecondary)
+                            .textCase(.uppercase)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("切换模型")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        onReload()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("重新读取模型目录")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func selection(for info: ModelInfo) -> ModelSelection {
+        ModelSelection(
+            provider: info.provider,
+            model: info.id,
+            reasoningEffort: info.defaultEffort ?? info.efforts.first?.id
+        )
+    }
+
+    private func isCurrent(_ info: ModelInfo) -> Bool {
+        guard let current else { return false }
+        return current.provider == info.provider && current.model == info.id
+    }
+
+    private func row(_ info: ModelInfo) -> some View {
+        HStack(alignment: .top, spacing: DshSpacing.s) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(info.name)
+                    .font(isCurrent(info) ? DshFont.bodyEmphasized : DshFont.body)
+                    .foregroundColor(DshColor.text)
+                    .multilineTextAlignment(.leading)
+                Text(detail(for: info))
+                    .font(DshFont.caption)
+                    .foregroundColor(DshColor.textSecondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            if isCurrent(info) {
+                Image(systemName: "checkmark")
+                    .font(DshFont.subheadlineEmphasized)
+                    .foregroundColor(DshColor.accent)
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(info.name)，\(detail(for: info))")
+        .accessibilityValue(isCurrent(info) ? "当前使用" : "")
+        .accessibilityAddTraits(isCurrent(info) ? [.isSelected] : [])
+    }
+
+    private func detail(for info: ModelInfo) -> String {
+        var parts: [String] = []
+        if let description = info.description?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !description.isEmpty {
+            parts.append(description)
+        }
+        parts.append(info.id)
+        if info.efforts.count > 1 {
+            parts.append("\(info.efforts.count) 档推理强度")
+        }
+        return parts.joined(separator: " · ")
     }
 }

@@ -12,8 +12,53 @@
 // Fenced code gets monospace + horizontal scrolling instead of wrapping, which
 // keeps long commands and stack traces readable on a phone.
 
+import Foundation
 import SwiftUI
 import UIKit
+
+// MARK: - Memoisation
+
+/// A tiny bounded memo for the two pure-but-expensive steps of this renderer.
+///
+/// SwiftUI asked `MarkdownText.body` for its blocks on *every* evaluation, and a
+/// streaming reply re-evaluates the row many times per second: a long answer was
+/// therefore re-parsed — and every inline run re-attributed — dozens of times a
+/// second, on the main thread. With the memo, re-rendering unchanged text is a
+/// dictionary lookup, and a finished message is parsed once.
+final class MarkdownMemo<Value> {
+    private let lock = NSLock()
+    private var values: [String: Value] = [:]
+    private var keys: [String] = []
+    private let limit: Int
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    func value(for key: String, _ make: () -> Value) -> Value {
+        lock.lock()
+        if let hit = values[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        // Parse outside the lock: this is the slow part and it must not serialise
+        // other cache hits behind it.
+        let made = make()
+
+        lock.lock()
+        if values.updateValue(made, forKey: key) == nil {
+            keys.append(key)
+            if keys.count > limit {
+                let evicted = keys.removeFirst()
+                values.removeValue(forKey: evicted)
+            }
+        }
+        lock.unlock()
+        return made
+    }
+}
 
 // MARK: - Blocks
 
@@ -33,7 +78,13 @@ struct MarkdownListItem: Equatable {
 }
 
 enum MarkdownParser {
+    private static let memo = MarkdownMemo<[MarkdownBlock]>(limit: 48)
+
     static func blocks(_ text: String) -> [MarkdownBlock] {
+        memo.value(for: text) { parse(text) }
+    }
+
+    private static func parse(_ text: String) -> [MarkdownBlock] {
         let lines = text.components(separatedBy: .newlines)
         var blocks: [MarkdownBlock] = []
         var paragraph: [String] = []
@@ -160,7 +211,13 @@ enum MarkdownParser {
 // MARK: - Inline styling
 
 enum InlineMarkdown {
+    private static let memo = MarkdownMemo<AttributedString>(limit: 512)
+
     static func attributed(_ text: String) -> AttributedString {
+        memo.value(for: text) { build(text) }
+    }
+
+    private static func build(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible

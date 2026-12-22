@@ -17,19 +17,30 @@ The exact wire protocol is frozen in [`docs/CONTRACT.md`](docs/CONTRACT.md). Tha
 
 ### 1. Add the plugin to your DSH host
 
-The plugin is **not on npm yet**: the
-[Publish Plugin to npm](.github/workflows/plugin-publish.yml) workflow is ready
-but needs an `NPM_TOKEN` secret, so no release has been published to the
-registry. Install it from a local checkout instead:
+`dsh-ios-access` is a Host-side bundle: one package, no build step and no runtime
+dependencies, so it installs in seconds with the profile's own pnpm — the same
+command works on any machine that runs DSH:
 
-```
-plugin_manager install_bundle link:/absolute/path/to/dsh-ios/plugin
+```sh
+# the packaged tarball attached to the plugin release
+dsh plugin --profile web add \
+  https://github.com/roysion/dsh-ios/releases/download/plugin-v0.2.0/dsh-ios-access-0.2.0.tgz
+
+# or a checkout that already exists on that machine
+dsh plugin --profile web add /absolute/path/to/dsh-ios/plugin
 ```
 
-Once the repository has the secret, `plugin_manager install_bundle dsh-ios-access`
-becomes the self-updating path. The DSH host on the NAS this project targets has
-no `git` binary, so `install_bundle` must resolve against the registry or an
-absolute local path, never a git URL.
+Restart the profile if it was already running, then open **Settings → iOS
+access**. The package is **not on npm yet** — the
+[publish workflow](.github/workflows/plugin-publish.yml) needs an `NPM_TOKEN`
+secret — so the registry one-liner `dsh plugin --profile web add dsh-ios-access`
+does not work today.
+
+DSH has **no auto-update for bundles**: nothing re-resolves an installed bundle
+on start, on a DSH upgrade, or in the background. A new version is an explicit
+re-install for a tarball or a checkout, and only a registry install gets the
+Plugins page's *Versions → Update*. [`docs/PLUGIN-INSTALL.md`](docs/PLUGIN-INSTALL.md)
+lists every mechanism, the exact commands, and what updating each kind requires.
 
 ### 2. Install the app on your iPhone
 
@@ -62,6 +73,7 @@ the only limits are Apple's own free-tier signing limits on your phone. See
 - [`docs/CONTRACT.md`](docs/CONTRACT.md) - frozen wire protocol (single source of truth).
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) - the three pieces, auth path, coexistence, no-cap design.
 - [`docs/INSTALL.md`](docs/INSTALL.md) - self-signing routes and free-Apple-ID limits.
+- [`docs/PLUGIN-INSTALL.md`](docs/PLUGIN-INSTALL.md) - installing the plugin on another DSH, and how updating works (there is no auto-update).
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) - phased plan.
 
 ## License
