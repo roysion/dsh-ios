@@ -53,6 +53,13 @@ real DSH instance or in CI, not merely written.
 - [x] `v0.1.1` released: `DshIOS-unsigned.ipa` (1,817,790 bytes) + `SHA256SUMS`;
   the in-app update checker resolves it through `releases/latest` and the asset
   digest matches the published checksum.
+- [x] `v0.1.2` released from the commit that fixed the two test expectations
+  (`DshIOS-unsigned.ipa`, 1,478,553 bytes, build 11). The scheme now pins
+  `gatherCoverageData: false`, so this is the first app binary built without
+  coverage instrumentation: `v0.1.1` carried a 114,688-byte `__LLVM_COV` segment
+  and ~1.4 MB of extra `__LINKEDIT`, which accounts for the ~340 KB IPA
+  difference on an otherwise similar source tree. Two releases now exist, so the
+  in-app update flow has something real to react to.
 - [ ] Plugin published to npm (`plugin-publish.yml` needs an `NPM_TOKEN`).
 
 ## Phase 5 — Verification ledger
