@@ -7,6 +7,13 @@ name: iOS unit tests
 # is refined.
 on:
   push:
+    # `branches` is deliberate: a `v*` tag push is a build request for
+    # `ios-ipa.yml`, and the tag points at a commit whose tests already ran on
+    # `main`. Without this line a tag push also queued a second simulator run
+    # (path filters are not applied to tag events), which competed with the IPA
+    # build for the same scarce macOS arm64 runner.
+    branches:
+      - main
     paths:
       - "ios/**"
       - ".github/workflows/ios-tests.yml"

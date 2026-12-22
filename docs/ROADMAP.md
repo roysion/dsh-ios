@@ -171,6 +171,7 @@ renders the old flat layout, so an older Host keeps working.
 | `ios-ipa.yml` | a manual dispatch without `marketing_version` built with `project.yml`'s 0.1.0 and skipped the version assert — a release could ship a wrong version | fail closed |
 | `project.yml` | `ONLY_ACTIVE_ARCH=NO` applied to Debug too, slowing every simulator build | Release only |
 | `SettingsView` | "协议与安装文档" linked the upstream README; force-unwrapped URLs; a failed reconnect only reported when the state was `.offline` | correct links, no force unwrap, report every non-connected outcome |
+| `ios-tests.yml` | a `v*` tag push queued a **second** simulator run: path filters are not applied to tag events, so the tag rebuilt the tree that had just passed on `main`, competing with the IPA build in the same scarce macOS arm64 pool | `push` is restricted to `branches: [main]`; a tag is a build request, not a test request |
 
 ### The update card
 
@@ -221,3 +222,24 @@ Not yet verified, and why:
   key without browsing is inert, not broken.
 - **mDNS discovery, Windows/Docker/DSM/fnOS networking.** No such hardware here;
   see `docs/NETWORKING.md` for the assumptions.
+
+## Release ledger
+
+Older tags are recorded in Phase 4; these are the last two.
+
+| Tag | Build | `DshIOS-unsigned.ipa` | SHA-256 | How it was verified |
+|---|---|---|---|---|
+| `v0.1.3` | 12 | 1,478,598 B | `0c010fa7…01ef` | `releases/latest` resolves it and the asset digest matches `SHA256SUMS` |
+| `v0.1.4` | 14 | 1,561,267 B | `68fea64e…cbfd` | 76 simulator tests green on `1c1fa65` (run `51079075704`, second attempt); the packaged `Info.plist` was re-read from the *downloaded* IPA — 0.1.4, `NSAllowsLocalNetworking`, `_dships._tcp`, min iOS 16.0 — and a local `sha256sum` of that download equals the published `SHA256SUMS` and GitHub's own asset digest |
+
+`v0.1.4` took a detour worth recording, because it changes what a red build
+means. Its tag-triggered run never reached a runner: `The job was not acquired
+by Runner of type hosted even after multiple attempts`, with GitHub's own
+annotation blaming macOS arm64 capacity. That is an infrastructure failure, not
+a code failure — and it is why an earlier run of a *different* commit also
+showed "failure" with no steps. A `workflow_dispatch` build with
+`marketing_version=0.1.4` did get a runner; a dispatch build uploads to a
+**draft** release named after the ref, so the assets were downloaded, hashed and
+their `Info.plist` re-read on this host, and the draft was then promoted to
+`v0.1.4` (`PATCH /releases/{id}`, `draft: false`, release notes attached). The
+published tag therefore points at the commit whose artifacts were verified.
