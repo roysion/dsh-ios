@@ -1,0 +1,204 @@
+name: Build & Release iOS IPA
+
+# Builds an UNSIGNED iOS device binary, packages it as a sideloadable IPA, and
+# (on tag) attaches it to a GitHub Release. macOS minutes are consumed, so the
+# workflow is guarded: doc-only or plugin-only pushes do not trigger it.
+on:
+  push:
+    tags:
+      - "v*"
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-ipa.yml"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Create a GitHub Release with the IPA (tag pushes always release)"
+        type: boolean
+        default: false
+      marketing_version:
+        description: "MARKETING_VERSION override (blank keeps the project.yml value)"
+        type: string
+        default: ""
+      build_number:
+        description: "CURRENT_PROJECT_VERSION override (blank keeps the project.yml value)"
+        type: string
+        default: ""
+
+# One build per ref; a newer push to the same ref cancels the in-flight build.
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  PROJECT: ios/DshIOS.xcodeproj
+  SCHEME: DshIOS
+  DERIVED_DATA: build
+  IPADIST: dist
+
+jobs:
+  build-unsigned-ipa:
+    name: Build unsigned IPA (device)
+    # macos-latest resolves to the current macOS image (macos-26 as of Jul 2026).
+    # Pin explicitly so a runner-image bump cannot silently change the toolchain.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Fail closed: the pinned Xcode must exist, otherwise xcodebuild would fall
+      # back to an arbitrary default and the build could pass on the wrong SDK.
+      - name: Select pinned Xcode (26.6)
+        run: |
+          set -euo pipefail
+          PINNED="/Applications/Xcode_26.6.app"
+          if [ ! -d "$PINNED" ]; then
+            echo "::error::Pinned Xcode not found at $PINNED. Available:"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            exit 1
+          fi
+          sudo xcode-select -s "$PINNED"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      # Cache Swift Package Manager checkouts. The project currently vendors no
+      # SPM packages, so this is a no-op today but keeps cold builds fast if a
+      # dependency is added later. Keyed on the resolved Package.resolved.
+      - name: Cache SPM packages
+        uses: actions/cache@v4
+        with:
+          path: ios/DshIOS.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          key: spm-${{ runner.os }}-${{ hashFiles('ios/project.yml') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Build (unsigned, generic iOS device)
+        env:
+          MARKETING_VERSION: ${{ inputs.marketing_version }}
+          CURRENT_PROJECT_VERSION: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            -project "$PROJECT"
+            -scheme "$SCHEME"
+            -configuration Release
+            -sdk iphoneos
+            -destination "generic/platform=iOS"
+            -derivedDataPath "$DERIVED_DATA"
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_ENTITLEMENTS=""
+            PROVISIONING_PROFILE_SPECIFIER=""
+            DEVELOPMENT_TEAM=""
+            ONLY_ACTIVE_ARCH=NO
+            # No SPM dependencies today; these skip flags keep the build working
+            # if a package/plugin is added later without tripping package-plugin
+            # validation that would need an interactive trust prompt in CI.
+            -skipPackagePluginValidation
+            -skipMacroValidation
+          )
+          # Append overrides only when provided so the project.yml defaults hold.
+          [ -n "${MARKETING_VERSION:-}" ] && ARGS+=("MARKETING_VERSION=${MARKETING_VERSION}")
+          [ -n "${CURRENT_PROJECT_VERSION:-}" ] && ARGS+=("CURRENT_PROJECT_VERSION=${CURRENT_PROJECT_VERSION}")
+          xcodebuild build "${ARGS[@]}" | tee build.log
+
+      - name: Assert the built .app is not code-signed
+        run: |
+          set -euo pipefail
+          APP=$(find "$DERIVED_DATA/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" -print -quit)
+          if [ -z "$APP" ]; then
+            echo "::error::No .app produced under Release-iphoneos"
+            exit 1
+          fi
+          echo "Built app: $APP"
+          if [ -d "$APP/_CodeSignature" ]; then
+            echo "::error::Expected an UNSIGNED app but found _CodeSignature. Signing flags leaked."
+            exit 1
+          fi
+          # A real provisioning profile must not be embedded either.
+          if [ -f "$APP/embedded.mobileprovision" ]; then
+            echo "::error::Found embedded.mobileprovision in an unsigned build."
+            exit 1
+          fi
+          echo "OK: app is unsigned."
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(find "$DERIVED_DATA/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" -print -quit)
+          mkdir -p "$IPADIST/Payload"
+          cp -a "$APP" "$IPADIST/Payload/"
+          ( cd "$IPADIST" && zip -qry "DshIOS-unsigned.ipa" Payload )
+          echo "IPA: $IPADIST/DshIOS-unsigned.ipa"
+          ls -la "$IPADIST"
+
+      - name: Compute SHA256
+        run: |
+          set -euo pipefail
+          shasum -a 256 "$IPADIST/DshIOS-unsigned.ipa" | tee "$IPADIST/SHA256SUMS"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DshIOS-unsigned-ipa
+          path: |
+            dist/DshIOS-unsigned.ipa
+            dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+      # Release only on tag, or when workflow_dispatch explicitly asks for it.
+      - name: Compute release decision
+        id: rel
+        env:
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+          WANT_RELEASE: ${{ inputs.release }}
+        run: |
+          if [ "$IS_TAG" = "tag" ] || [ "$WANT_RELEASE" = "true" ]; then
+            echo "do_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "do_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        if: ${{ steps.rel.outputs.do_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          RELEASE_ARGS=()
+          # Tag push: create the release if missing. Dispatch on a branch: create
+          # a draft against the current tag or the branch name.
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            if ! gh release view "$TAG" >/dev/null 2>&1; then
+              gh release create "$TAG" \
+                --title "$TAG" \
+                --notes "Unsigned sideloadable DshIOS client build for $TAG. See docs/INSTALL.md." \
+                --verify-tag
+            fi
+          else
+            gh release create "$TAG" \
+              --title "$TAG (manual build)" \
+              --notes "Manual unsigned build. See docs/INSTALL.md." \
+              --draft
+          fi
+          # Upload assets; --clobber makes re-runs idempotent. This single upload
+          # step doubles as the fallback if `release create` already ran without
+          # assets (e.g. a retry), because gh release upload --clobber overwrites.
+          gh release upload "$TAG" "$IPADIST/DshIOS-unsigned.ipa" "$IPADIST/SHA256SUMS" --clobber

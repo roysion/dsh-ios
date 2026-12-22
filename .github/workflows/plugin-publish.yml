@@ -1,0 +1,62 @@
+name: Publish Plugin to npm
+
+# Manual-only. Publishes the dsh-ios-access bundle to the public npm registry
+# so that DSH's plugin_manager can install it as the self-updating path. This is
+# the ONLY self-updating install route: the DSH host on the NAS has no `git`
+# binary, so install_bundle must resolve against the registry (or an absolute
+# path), never a git URL.
+#
+# Setup required once in the GitHub repo:
+#   Settings -> Secrets and variables -> Actions -> New repository secret
+#     Name:  NPM_TOKEN
+#     Value: an npm automation/publish token with write access to the package.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run npm publish --dry-run (packs and validates, does NOT publish)"
+        type: boolean
+        default: true
+      tag:
+        description: "npm dist-tag to publish under (default: latest)"
+        type: string
+        default: "latest"
+
+defaults:
+  run:
+    working-directory: plugin
+
+jobs:
+  publish:
+    name: npm publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org/"
+
+      # Provenance requires id-token: write + a trusted publisher; a plain
+      # token publish cannot sign, so it is explicitly disabled here.
+      - name: Publish (or dry-run)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          publish_args=(--provenance=false --access public)
+          [ -n "$TAG" ] && publish_args+=(--tag "$TAG")
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: validating pack without publishing"
+            npm publish --dry-run "${publish_args[@]}"
+          else
+            if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+              echo "::error::NPM_TOKEN secret is not set; cannot publish."
+              exit 1
+            fi
+            npm publish "${publish_args[@]}"
+          fi

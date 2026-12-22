@@ -1,0 +1,154 @@
+# iOS access
+
+`dsh-ios-access` lets a native iOS client talk to one DeepSeek Harness host. It
+adds a pairing flow, an unlimited device registry, and an authenticated reverse
+proxy in front of DSH. It is one half of the `ios-access` contract; the frozen
+interface for both halves is `docs/CONTRACT.md` in the repository.
+
+## What it adds
+
+- **Settings → iOS access** — a settings page that shows the listener and TLS
+  readout, opens a pairing window with a scannable QR code, and lists paired
+  devices with search, paging, last-seen time, revoke, and reset.
+- **A management API** on the DSH webserver under `/api/ios-access`, reachable
+  from the loopback owner only: `pairing/open`, `devices`, `devices/revoke`,
+  `devices/reset`, `health`.
+- **Its own listener** (default `127.0.0.1:3445`) for the app: `/ios/health`,
+  `/ios/auth/{pair,renew,probe,logout}`, and a reverse proxy for everything
+  else, including a byte-for-byte relay of the `/api/remote.mux` WebSocket.
+
+## Install and enable
+
+The package is a bundle: `package.json` declares `dsh.bundle.patch` and the
+patch inserts the row `ios-access-settings` for plugin name `dsh-ios-access`.
+Install it through the plugin manager (`install_bundle`), then enable the
+`ios-access-settings` row. There is no build step, no dependency to install, and
+no script to run: the plugin is plain ESM JavaScript for Node 20 and newer.
+
+State lives under `<dshHome>/ios-access/`:
+
+```
+ios-access/
+  devices/<deviceId>.json   one file per paired device
+```
+
+`pairing.json` and `settings.json` are reserved by the contract and are not
+written by this version: the pairing window is intentionally memory-only, and
+configuration is the row in `cordis.patch.yml` rather than a private file.
+
+## Configuration
+
+Every value below is a field of the row's `config`; the defaults are exactly the
+ones the patch writes.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `stateDir` | `dshHomePath('ios-access')` | State directory; `instanceId` is its SHA-256, first 16 hex characters |
+| `listenHost` | `127.0.0.1` | Concrete IPv4/IPv6 literal; `0.0.0.0` and `::` are rejected |
+| `listenPort` | `3445` | Listener port; `0` asks the OS for one |
+| `lanMode` | `false` | Required for a non-loopback listener; also requires `tls.mode: provided` and a named `trustedAuthorities` entry |
+| `trustedAuthorities` | `[]` | The authorities a phone uses to reach the listener; the first one becomes the pairing origin in LAN mode |
+| `tls` | `{ mode: 'disabled' }` | `disabled` is allowed on a loopback listener only; `provided` needs absolute `certFile` and `keyFile` |
+| `pairingTtlMs` | `120000` | Pairing window lifetime, 10 000–600 000 |
+| `deviceTtlMs` | `7776000000` | Absolute device lifetime (90 days) |
+| `sessionTtlMs` | `28800000` | Session lifetime (8 h); may not exceed `deviceTtlMs` |
+| `maxDevices` | `null` | **`null` means unlimited**; a number is an operator-named cap |
+| `maxSessions` | `256` | Named bound on live sessions |
+| `maxConnections` | `256` | Named bound on open proxied connections and upgrades |
+| `maxBodyBytes` | `167772160` | Proxied request body cap (160 MiB) |
+| `requestTimeoutMs` | `120000` | Proxied request timeout |
+| `rateLimitWindowMs` | `60000` | Pairing rate-limit window |
+| `maxPairingAttempts` | `8` | Pairing attempts per window per source |
+| `maxRateLimitKeys` | `512` | Rate-limit table size; a full table fails closed |
+
+`maxDevices: null` is the point of the registry: there is no count check at
+boot and no implicit cap. Only an explicit number is enforced, and then the
+pairing answer is `409 DEVICE_CAPACITY` — never the contract's forbidden
+`DEVICE_LIMIT`.
+
+## Pairing
+
+1. In **Settings → iOS access**, choose **Open pairing window**. The page shows a
+   QR code and the `dshios://pair?…` URL, and states when the window closes.
+2. The app scans the QR code and posts the pairing token to `POST /ios/auth/pair`
+   with a device label, platform, and client version.
+3. The host answers `deviceId`, `deviceToken`, `sessionToken` and their expiry.
+   The window is now closed: the token cannot be replayed.
+4. The app uses `sessionToken` as `Authorization: Bearer …` plus `X-Device-Id`
+   on every proxied request, and `deviceToken` on `/ios/auth/renew` to get a new
+   session (also 8 h) and on `/ios/auth/probe` to check itself.
+
+Only one pairing window exists at a time; opening another replaces it. A wrong
+token answers `PAIRING_INVALID` and leaves the window open, so a typo does not
+cancel pairing.
+
+## Security model
+
+- **Management surface.** `/api/ios-access` requires a live DSH peer *and* a
+  loopback socket from an `owner` principal. Anything else, including a remote
+  browser session on a LAN-bound DSH, answers `403 NOT_LOOPBACK`.
+- **Pairing tokens.** 32 random bytes, base64url, one-shot, memory only; only the
+  SHA-256 digest is held, and a successful pair clears it.
+- **Device tokens.** 32 random bytes, returned once; the registry stores the
+  SHA-256 digest only, so a copied state directory yields no usable credential.
+- **Sessions.** In-process only; a host restart ends them and the device token
+  renews them.
+- **Proxy.** The app never holds a DSH credential. The plugin mints its own
+  owner session with the DSH `authentication-token` `/connect` exchange, caches
+  the signed cookie, renews it on rejection, and injects it after stripping
+  `Authorization`, `X-Device-Id`, `Cookie` and `Host` from the app's request.
+- **Upgrades.** Only `/api/remote.mux` may be upgraded; every other upgrade path
+  answers `403`. Frames are relayed as raw bytes, never decoded or re-encoded.
+- **Rate limiting.** Fixed window, 8 attempts per 60 s per source, with a
+  bounded key table that fails closed: when the table is full, an unseen source
+  is refused rather than admitted.
+- **LAN.** A non-loopback listener is refused without `lanMode: true`, a concrete
+  address, TLS, and a named authority, because the device token must not cross
+  the LAN in clear text.
+
+## Limitations
+
+- **Upstream token discovery.** The plugin finds the DSH launch token through
+  the public `webserver/entry-url` event, because `authentication-token` keeps
+  it in a module-private map. If a host publishes no token-bearing entry, every
+  proxied request answers `503 UNAUTHENTICATED`; the plugin never proxies
+  unauthenticated.
+- **A body-carrying request whose cookie was rejected is answered, not retried.**
+  Refreshing the cookie mid-upload would mean buffering the body. The proxy
+  renews the cookie and answers the app with the upstream status; the app's own
+  retry then succeeds.
+- **`renew` and `probe` scan the registry.** Only digests are stored, so there is
+  no plaintext-token index to look up; the scan is linear in device count and
+  runs only on those two endpoints.
+- **No HTTPS upstream support beyond loopback self-signed material.** The
+  upstream hop is this machine's own listener; a TLS upstream is dialled with
+  certificate verification disabled for that loopback hop only.
+- **No device-hub registration.** Paired phones are not published to DSH's
+  device directory, so they do not appear in DSH's own device list.
+- **One pairing window.** A second operator opening a window replaces the first;
+  there is no per-operator queue.
+- **Unverified at runtime.** The browser rendering of the settings page and the
+  `/connect` exchange against a live DSH were not exercised here; see the test
+  suite for what is verified.
+
+## Coexistence
+
+The plugin owns no route it does not register: `/api/ios-access` and its own
+listener. It does not touch `/api/mobile-access` (dsh-mobile), `/dsh-go`
+(dsh-go-bridge), or `/api/remote.mux` (DSH itself, which this plugin only
+proxies). Running all three side by side is expected: dsh-mobile serves the
+browser, dsh-go-bridge serves the dsh-Go client, and this plugin serves the
+native iOS app. Only this plugin's listener and state directory are new; a
+different `listenPort` is the one thing to change if another plugin already
+holds 3445.
+
+## Tests
+
+`node --test test/` in the package runs the suite: configuration resolution
+(including `maxDevices: null`), the device registry (unlimited count, corrupt
+quarantine, atomic 0600 writes, digest-only storage), the pairing window,
+the rate limiter's fail-closed table, QR structural invariants plus a
+module-for-module reference vector, the proxy's header handling and upgrade
+allowlist, the management and client endpoints end to end against a fake DSH,
+and the client module's slot registration and dictionary parity with
+`locale/*.json`.

@@ -1,0 +1,16 @@
+# Normalize line endings to LF in the repo; working trees keep native endings.
+* text=auto eol=lf
+
+# Mark generated/binary-ish assets explicitly.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.svg text eol=lf
+*.ipa binary
+*.dylib binary
+
+# Windows batch files must stay CRLF or they break on checkout.
+*.bat text eol=crlf
+*.cmd text eol=crlf

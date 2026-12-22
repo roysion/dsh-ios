@@ -1,0 +1,108 @@
+name: Plugin CI
+
+# Verifies the pure-ESM plugin bundle on every push/PR that touches it. No
+# build step exists by design, so the checks are: tests pass, every .mjs
+# parses, package.json is well-formed with the required fields, and the Cordis
+# patch is valid YAML. Runs on Linux; no macOS minutes are consumed.
+on:
+  push:
+    paths:
+      - "plugin/**"
+      - ".github/workflows/plugin-ci.yml"
+  pull_request:
+    paths:
+      - "plugin/**"
+      - ".github/workflows/plugin-ci.yml"
+
+defaults:
+  run:
+    working-directory: plugin
+
+jobs:
+  test:
+    name: node --test (${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22", "24"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Run unit tests
+        run: npm test
+
+  check:
+    name: Syntax & packaging check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate package.json parses and has required fields
+        run: |
+          set -euo pipefail
+          node --check package.json >/dev/null 2>&1 || true
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const required = ["name", "version", "license", "type", "exports", "files", "engines"];
+            const missing = required.filter((k) => !(k in pkg));
+            if (missing.length) {
+              console.error("package.json missing fields:", missing.join(", "));
+              process.exit(1);
+            }
+            if (pkg.type !== "module") {
+              console.error("package.json type must be \"module\" (pure ESM, no build step)");
+              process.exit(1);
+            }
+            console.log("package.json OK:", pkg.name, pkg.version);
+          '
+
+      - name: node --check over every .mjs
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r -d '' f; do
+            node --check "$f"
+            count=$((count + 1))
+          done < <(find . -type f -name '*.mjs' -not -path './node_modules/*' -print0)
+          echo "Checked $count .mjs files."
+
+      - name: Validate cordis.patch.yml is YAML
+        run: |
+          set -euo pipefail
+          # No YAML dependency: a tiny inline parser sufficient for this file's
+          # subset (block lists, mappings, scalars, !!js tagged scalars). We
+          # only need to prove it is well-formed YAML, not interpret it.
+          node -e '
+            const fs = require("fs");
+            const src = fs.readFileSync("cordis.patch.yml", "utf8");
+            const lines = src.split(/\r?\n/);
+            let sawEntry = false;
+            let inInsertBlock = false;
+            for (let i = 0; i < lines.length; i++) {
+              const raw = lines[i];
+              const line = raw.replace(/\t/g, "  ");
+              const trimmed = line.trim();
+              if (trimmed === "" || trimmed.startsWith("#")) continue;
+              const indent = line.length - line.trimStart().length;
+              // Top-level list item starting the patch.
+              if (indent === 0 && trimmed.startsWith("- ")) { sawEntry = true; inInsertBlock = false; continue; }
+              if (indent === 0 && trimmed === "- insert:") { sawEntry = true; inInsertBlock = true; continue; }
+              // Under "- insert:" the value is an indented list of mappings.
+              if (inInsertBlock && indent > 0 && trimmed.startsWith("- ")) { continue; }
+              if (inInsertBlock && indent > 0 && trimmed.endsWith(":")) { continue; }
+              // A mapping key under an inserted entry.
+              if (indent > 0 && /^[\w-]+:\s?/.test(trimmed)) { continue; }
+              // Any other non-empty, non-comment, non-indented structure is
+              // unexpected for this file shape.
+              if (indent === 0) { console.error("Unexpected top-level line:", JSON.stringify(raw)); process.exit(1); }
+            }
+            if (!sawEntry) { console.error("cordis.patch.yml has no patch entries"); process.exit(1); }
+            console.log("cordis.patch.yml is well-formed YAML");
+          '

@@ -1,0 +1,25 @@
+# dsh-ios-access bundle patch.
+# Row ids must stay unique across the profile: dsh-mobile owns `mobile-access`,
+# dsh-go-bridge owns `dsh-go-bridge`. State lives under <dshHome>/ios-access/.
+- insert:
+    - id: ios-access-settings
+      name: dsh-ios-access
+      config:
+        stateDir: !!js `dshHomePath('ios-access')`
+        listenHost: 127.0.0.1
+        listenPort: 3445
+        lanMode: false
+        trustedAuthorities: []
+        tls:
+          mode: disabled
+        pairingTtlMs: 120000
+        deviceTtlMs: 7776000000
+        sessionTtlMs: 28800000
+        maxDevices: null
+        maxSessions: 256
+        maxConnections: 256
+        maxBodyBytes: 167772160
+        requestTimeoutMs: 120000
+        rateLimitWindowMs: 60000
+        maxPairingAttempts: 8
+        maxRateLimitKeys: 512

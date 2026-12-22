@@ -1,0 +1,392 @@
+/**
+ * Runtime controller for the listen profile: load/persist the operator's
+ * selection, rebind the listener, keep DSH's trusted-host fence and the mDNS
+ * advertisement in step with it.
+ *
+ * `GET /api/ios-access/network` and `POST /api/ios-access/network/select` are
+ * thin wrappers over `state()` and `select()`; the settings page reads the same
+ * shapes. Selection is serialized: two concurrent requests cannot interleave a
+ * rebind.
+ */
+
+import { readFile } from 'node:fs/promises'
+import { hostname as osHostname } from 'node:os'
+
+import { createPublisher } from './mdns.js'
+import { defaultCandidate, detectMdns, enumerateCandidates } from './netinfo.js'
+import { originWithPort, resolveProfile } from './proxyprofile.js'
+import { isLoopbackAddress, writeFileAtomic } from './util.js'
+
+/** Version of the `settings.json` payload this release writes. */
+export const SETTINGS_VERSION = 1
+
+/**
+ * Read the persisted network selection.
+ * @param {string} file - absolute `settings.json` path.
+ * @param {any} logger - diagnostics sink.
+ * @returns {Promise<{mode?: string, bindAddress?: string, publicOrigin?: string|null}|undefined>} the saved selection, when present and readable.
+ */
+export async function loadSettings(file, logger) {
+  let text
+  try {
+    text = await readFile(file, 'utf8')
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return undefined
+    logger?.warn?.('ios-access: cannot read the network settings file', error)
+    return undefined
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    logger?.warn?.('ios-access: the network settings file is not valid JSON', error)
+    return undefined
+  }
+  const profile = parsed?.profile
+  if (profile === null || typeof profile !== 'object' || Array.isArray(profile)) return undefined
+  const selection = {}
+  if (typeof profile.mode === 'string') selection.mode = profile.mode
+  if (typeof profile.bindAddress === 'string') selection.bindAddress = profile.bindAddress
+  if (typeof profile.publicOrigin === 'string') selection.publicOrigin = profile.publicOrigin
+  else if (profile.publicOrigin === null) selection.publicOrigin = null
+  return selection
+}
+
+/**
+ * Persist the network selection atomically, owner-only.
+ * @param {string} file - absolute `settings.json` path.
+ * @param {{mode: string, bindAddress: string, publicOrigin: string|null}} selection - selection to persist.
+ * @param {() => number} [now] - clock, for tests.
+ * @returns {Promise<void>} resolves once the file is durable.
+ */
+export async function saveSettings(file, selection, now = Date.now) {
+  const payload = {
+    version: SETTINGS_VERSION,
+    profile: {
+      mode: selection.mode,
+      bindAddress: selection.bindAddress,
+      publicOrigin: selection.publicOrigin ?? null,
+    },
+    updatedAt: now(),
+  }
+  await writeFileAtomic(file, `${JSON.stringify(payload, null, 2)}\n`)
+}
+
+/**
+ * Reach DSH's live trusted-host fence.
+ *
+ * DSH validates `connection.trustedHosts` once at load and exposes no setter,
+ * so a profile selected at runtime cannot be written back through configuration.
+ * The service does keep the validated array and reads it on every request, so
+ * this adapter replaces that array's contents in place: entries the operator
+ * configured are never removed, only entries this plugin added for a previous
+ * profile. When the array is not reachable (a future DSH that wraps it), the
+ * selection still persists and the API answers `restartRequired: true` instead
+ * of pretending the fence changed.
+ * @param {any} ctx - plugin context.
+ * @param {any} logger - diagnostics sink.
+ * @returns {{live: boolean, current: () => string[], apply: (authorities: readonly string[]) => {applied: boolean, restartRequired: boolean}}} the adapter.
+ */
+export function createTrustedHostsAdapter(ctx, logger) {
+  let service
+  try {
+    service = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection
+  } catch {
+    service = undefined
+  }
+  let live
+  try {
+    live = service !== undefined && service !== null && Array.isArray(service.trustedHosts)
+      ? service.trustedHosts
+      : undefined
+  } catch {
+    live = undefined
+  }
+  /** Authorities this plugin added, so a later selection can withdraw them. */
+  const owned = new Set()
+  return {
+    live: live !== undefined,
+    current: () => (live === undefined ? [] : [...live]),
+    /**
+     * @param {readonly string[]} authorities - bare `host[:port]` entries the profile requires.
+     * @returns {{applied: boolean, restartRequired: boolean}} whether the live fence took them.
+     */
+    apply(authorities) {
+      if (live === undefined) {
+        logger?.warn?.(
+          'ios-access: connection.trustedHosts is not reachable at runtime; '
+          + `add ${authorities.join(', ') || '(nothing)'} to the connection row and restart DSH`,
+        )
+        return { applied: false, restartRequired: true }
+      }
+      for (const entry of [...owned]) {
+        const index = live.indexOf(entry)
+        if (index !== -1) live.splice(index, 1)
+        owned.delete(entry)
+      }
+      for (const entry of authorities) {
+        if (!live.includes(entry)) {
+          live.push(entry)
+          owned.add(entry)
+        }
+      }
+      return { applied: true, restartRequired: false }
+    },
+  }
+}
+
+/**
+ * Create the network controller for one runtime.
+ * @param {object} options - controller options.
+ * @param {any} options.app - the plugin runtime state (listener, config, logger).
+ * @param {Readonly<any>} options.config - resolved plugin configuration.
+ * @param {any} options.logger - diagnostics sink.
+ * @param {() => ReturnType<typeof enumerateCandidates>} [options.interfaces] - candidate source, for tests.
+ * @param {(options?: object) => ReturnType<typeof detectMdns>} [options.detect] - mDNS capability detection, for tests.
+ * @param {(options: object) => ReturnType<typeof createPublisher>} [options.publisherFactory] - publisher factory, for tests.
+ * @param {() => number} [options.now] - clock, for tests.
+ * @returns {object} the controller.
+ */
+export function createNetworkController({
+  app,
+  config,
+  logger,
+  interfaces = () => enumerateCandidates(),
+  detect = (options) => detectMdns(options),
+  publisherFactory = (options) => createPublisher(options),
+  now = Date.now,
+}) {
+  /** @type {any} */
+  let profile = config.profile
+  let publisher
+  /** @type {ReturnType<typeof detectMdns>|undefined} */
+  let capability
+  /** @type {Promise<unknown>} */
+  let queue = Promise.resolve()
+
+  const port = () => {
+    const address = app.server?.address?.()
+    if (typeof address === 'object' && address !== null && typeof address.port === 'number' && address.port !== 0) {
+      return address.port
+    }
+    return app.listen.port ?? profile.listenPort
+  }
+
+  const candidates = () => interfaces()
+
+  const detectCapability = () => {
+    if (capability === undefined) {
+      const hostname = config.mdns.label ?? osHostname()
+      capability = detect({ hostname })
+    }
+    return capability
+  }
+
+  const hostLabel = () => detectCapability().label
+
+  const mdnsState = () => {
+    const capabilityNow = detectCapability()
+    const selected = config.mdns.enabled && profile.mode !== 'reverse-proxy'
+    return {
+      enabled: config.mdns.enabled,
+      selected,
+      running: publisher !== undefined,
+      available: capabilityNow.available,
+      provider: capabilityNow.provider,
+      label: hostLabel(),
+      hostname: capabilityNow.hostname,
+      reason: publisher !== undefined
+        ? undefined
+        : (profile.mode === 'reverse-proxy' && config.mdns.enabled
+            ? 'reverse-proxy mode has no LAN address to advertise; the phone uses the public origin'
+            : capabilityNow.reason),
+    }
+  }
+
+  /**
+   * @param {string} reason - why mDNS is not running.
+   */
+  const markMdnsFailure = (reason) => {
+    if (capability !== undefined) capability = { ...capability, available: false, reason }
+  }
+
+  const stopMdns = async () => {
+    const running = publisher
+    publisher = undefined
+    if (running === undefined) return
+    try {
+      await running.dispose()
+    } catch (error) {
+      logger?.warn?.('ios-access: cannot stop the mDNS publisher', error)
+    }
+  }
+
+  const startMdns = async () => {
+    await stopMdns()
+    if (!config.mdns.enabled || profile.mode === 'reverse-proxy') return
+    const capabilityNow = detectCapability()
+    if (!capabilityNow.available || capabilityNow.provider === null) return
+    const address = profile.bindAddress
+    const family = address.includes(':') ? 6 : 4
+    const created = publisherFactory({
+      advertisement: () => ({
+        instance: hostLabel(),
+        host: hostLabel(),
+        address,
+        family,
+        port: port(),
+        txt: { v: 1, iid: config.instanceId, name: hostLabel() },
+      }),
+      provider: capabilityNow.provider,
+      interfaces: candidates(),
+      logger,
+    })
+    try {
+      await created.start()
+      publisher = created
+    } catch (error) {
+      markMdnsFailure(error instanceof Error ? error.message : String(error))
+      logger?.warn?.('ios-access: mDNS advertisement failed', error)
+    }
+  }
+
+  const trustedHostsState = () => {
+    const adapter = app.trustedHosts
+    const required = [...profile.authorities]
+    const applied = adapter?.live === true
+    return {
+      required,
+      applied,
+      restartRequired: !applied,
+      live: adapter?.current?.() ?? [],
+      note: applied
+        ? undefined
+        : 'DSH reads connection.trustedHosts at load; add the required authorities to that row and restart DSH',
+    }
+  }
+
+  const syncTrustedHosts = () => {
+    app.trustedHosts?.apply?.(profile.authorities)
+    return trustedHostsState()
+  }
+
+  const setListen = (next) => {
+    const boundPort = port()
+    app.listen.host = next.bindAddress
+    app.listen.port = boundPort
+  }
+
+  const profileState = () => ({
+    mode: profile.mode,
+    bindAddress: profile.bindAddress,
+    listenPort: profile.listenPort,
+    publicOrigin: profile.publicOrigin,
+    tls: { mode: profile.tls.mode },
+  })
+
+  /**
+   * @returns {object} the management-facing network state.
+   */
+  const state = () => ({
+    candidates: candidates(),
+    profile: profileState(),
+    origin: originWithPort(profile, port()),
+    pairOrigin: originWithPort(profile, port()),
+    listen: { host: app.listen.host, port: port() },
+    mdns: mdnsState(),
+    trustedHosts: trustedHostsState(),
+  })
+
+  /**
+   * Validate, apply and persist one selection.
+   * @param {object} body - `{mode, bindAddress, publicOrigin?}`.
+   * @returns {Promise<object>} the new network state.
+   */
+  const select = async (body) => {
+    const mode = body.mode === undefined ? profile.mode : body.mode
+    const available = candidates()
+    let bindAddress = body.bindAddress
+    if (bindAddress === undefined) {
+      bindAddress = mode === 'reverse-proxy'
+        ? '127.0.0.1'
+        : (defaultCandidate(available)?.address ?? profile.bindAddress)
+    }
+    if (typeof bindAddress !== 'string' || bindAddress === '') {
+      throw Object.assign(new Error('bindAddress must be a non-empty address literal'), { code: 'BAD_REQUEST' })
+    }
+    if (!isLoopbackAddress(bindAddress) && !available.some((entry) => entry.address === bindAddress)) {
+      throw Object.assign(
+        new Error(`bindAddress ${bindAddress} is not an address of this host; choose one from the candidate list`),
+        { code: 'BAD_REQUEST' },
+      )
+    }
+    const candidate = available.find((entry) => entry.address === bindAddress)
+    let publicOrigin = body.publicOrigin
+    if (publicOrigin === undefined && mode === 'reverse-proxy') publicOrigin = profile.publicOrigin
+    if (mode !== 'reverse-proxy') publicOrigin = null
+    const next = resolveProfile({
+      mode,
+      bindAddress,
+      listenPort: config.listenPort,
+      publicOrigin,
+      tls: config.tls,
+      kind: candidate?.kind,
+    })
+    const previous = profile
+    let bound = { host: next.bindAddress, port: port() }
+    if (typeof app.hooks?.rebind === 'function') {
+      try {
+        const result = await app.hooks.rebind(next)
+        if (result !== undefined) bound = result
+      } catch (error) {
+        profile = previous
+        throw Object.assign(
+          new Error(`cannot listen on ${next.bindAddress}: ${error instanceof Error ? error.message : String(error)}`),
+          { code: 'REBIND_FAILED' },
+        )
+      }
+    }
+    profile = next
+    setListen(next)
+    app.listen.host = bound.host ?? next.bindAddress
+    app.listen.port = bound.port ?? app.listen.port
+    try {
+      await saveSettings(config.settingsFile, {
+        mode: next.mode,
+        bindAddress: next.bindAddress,
+        publicOrigin: next.publicOrigin,
+      }, now)
+    } catch (error) {
+      logger?.warn?.('ios-access: cannot persist the network selection', error)
+    }
+    syncTrustedHosts()
+    await startMdns()
+    return state()
+  }
+
+  return {
+    /** The current frozen profile. */
+    get profile() { return profile },
+    candidates,
+    state,
+    syncTrustedHosts,
+    trustedHostsState,
+    /**
+     * Serialize selections so two requests cannot interleave a rebind.
+     * @param {object} body - selection facts.
+     * @returns {Promise<object>} the new network state.
+     */
+    select(body) {
+      const run = queue.then(() => select(body))
+      queue = run.catch(() => {})
+      return run
+    },
+    /** Apply the initial fence and start the advertisement. */
+    async start() {
+      syncTrustedHosts()
+      await startMdns()
+    },
+    /** Send a goodbye and stop the advertisement. */
+    dispose: stopMdns,
+  }
+}
