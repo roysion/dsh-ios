@@ -184,7 +184,9 @@ export function classifyInterface(interfaceName, address) {
 
 /**
  * Whether an address is loopback, wildcard, or otherwise unusable as a bind
- * candidate. Zone indices are stripped before the check.
+ * candidate. Zone indices are stripped before the check; an IPv6 link-local
+ * address is dropped because a phone cannot dial it without a zone index and
+ * this plugin refuses zoned bind literals.
  * @param {string} address - address text.
  * @returns {boolean} true for loopback and wildcard literals.
  */
@@ -193,7 +195,10 @@ export function isUnreachableAddress(address) {
   const zoneAt = text.indexOf('%')
   if (zoneAt !== -1) text = text.slice(0, zoneAt)
   if (isIP(text) === 4) return text === '0.0.0.0' || text.startsWith('127.')
-  if (isIP(text) === 6) return /^[0:]+$/u.test(text) || text === '::1' || text === '0:0:0:0:0:0:0:1'
+  if (isIP(text) === 6) {
+    if (/^[0:]+$/u.test(text) || text === '::1' || text === '0:0:0:0:0:0:0:1') return true
+    return inIpv6Cidr(text, 'fe80::', 10)
+  }
   return true
 }
 

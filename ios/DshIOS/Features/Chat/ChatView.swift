@@ -1,0 +1,1285 @@
+// SPDX-FileCopyrightText: 2026 CikeSeven
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// The conversation screen: what the host agent said, what it is saying right
+// now, and the two ways it can stop and wait for a human.
+//
+// Shape of the screen (top to bottom):
+//
+//   • a two-line navigation title — session title + host chip, then a status
+//     line (dot + words + the model in use);
+//   • the transcript: one `LazyVStack` over `HostChatModel.items`, plus the
+//     live todo list and, at the tail, the approval / question cards. The cards
+//     are *not* owned by this view: they are rendered from
+//     `pendingApprovals` / `pendingQuestions`, so when any client answers (or
+//     the turn is cancelled) the request leaves the array and the card goes
+//     with it — no local "dismissed" bookkeeping to get out of sync;
+//   • the composer, pinned to the bottom edge so the keyboard pushes it up.
+//
+// Two behaviours are worth calling out because they are the difference between
+// "a text box" and "a chat":
+//
+// 1. **Pacing.** The host delivers assistant text in lumps (one WebSocket item
+//    may carry a whole paragraph). Painting each lump as it arrives looks like
+//    stuttering. `ChatStreamingText` therefore keeps a *shown* prefix of the
+//    arrived text and advances it at a steady rate with a bounded backlog, so
+//    text flows out smoothly and fast models never leave the tail behind. The
+//    algorithm below is original to this file (the idea, not the code, is
+//    shared with dsh-Go's AGPL `stream_pacer.dart` — see THIRD_PARTY_NOTICES).
+//
+// 2. **Stick to bottom.** Following the tail is a *mode*: it is on while the
+//    user is at the bottom and off the moment they scroll up to read. An
+//    approval or a question overrides that once (they need attention), and the
+//    floating "jump to latest" button restores the mode.
+//
+// Everything is Dynamic-Type safe (text styles only, no fixed line heights) and
+// VoiceOver-labelled; the transcript, the composer and the cards each expose
+// their own elements, and the streaming row announces that it is still writing.
+
+import Combine
+import SwiftUI
+import UIKit
+
+// MARK: - Scroll bookkeeping
+
+/// Identifiers used by the transcript's scroll bookkeeping.
+private enum ChatScroll {
+    /// Coordinate space of the transcript's viewport.
+    static let space = "dsh.chat.transcript"
+    /// Anchor pinned to the last pixel of content.
+    static let bottomAnchor = "dsh.chat.bottom"
+    /// How close to the bottom still counts as "following the tail".
+    static let followSlop: CGFloat = 56
+}
+
+/// How far the bottom anchor currently sits from the viewport's top edge.
+///
+/// The transcript is a `ScrollView` with no scroll-geometry API on iOS 16, so
+/// the bottom marker reports its own frame: sitting near the viewport's height
+/// means the tail is on screen, a large value means the user scrolled up.
+private struct TranscriptBottomEdge: PreferenceKey {
+    static let defaultValue: CGFloat = .greatestFiniteMagnitude
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+// MARK: - Screen
+
+@MainActor
+struct ChatView: View {
+    let host: HostRef
+    let sessionId: String
+    @ObservedObject var model: HostChatModel
+
+    @EnvironmentObject private var router: AppRouter
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var draft = ""
+    @State private var sendFailure: DshError?
+    @State private var loadFailure: DshError?
+    @State private var attachmentFailure: String?
+    @State private var isAtBottom = true
+    @State private var isSubmitting = false
+    @State private var didLoad = false
+    @State private var didApplyDefaultSelection = false
+    /// Bumped from outside the `ScrollViewReader` (keyboard, send) to ask it to
+    /// re-stick to the tail; handlers that already hold the proxy scroll directly.
+    @State private var scrollRequests = 0
+    @FocusState private var composerFocused: Bool
+
+    // MARK: Body
+
+    var body: some View {
+        Group {
+            if needsPairing {
+                rePairState
+            } else {
+                conversation
+            }
+        }
+        .background(DshColor.canvas)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { toolbarItems }
+        .task { await firstAppearance() }
+        .onChange(of: composerFocused) { focused in
+            // The keyboard covers the tail; re-stick so the newest line stays visible.
+            if focused { scrollRequests += 1 }
+        }
+    }
+
+    /// The ordinary case: transcript above, composer below.
+    private var conversation: some View {
+        VStack(spacing: 0) {
+            transcript
+            composerRegion
+        }
+    }
+
+    // MARK: Transcript
+
+    private var transcript: some View {
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: DshSpacing.m) {
+                        connectionBanner
+                        transcriptBody
+                        if !model.todos.isEmpty {
+                            ChatTodoDisclosure(items: model.todos)
+                        }
+                        attentionCards
+                        bottomAnchor
+                    }
+                    .padding(.horizontal, DshSpacing.l)
+                    .padding(.top, DshSpacing.m)
+                    .padding(.bottom, DshSpacing.l)
+                    .frame(maxWidth: DshMetrics.readableWidth)
+                    .frame(maxWidth: .infinity)
+                }
+                .coordinateSpace(name: ChatScroll.space)
+                .scrollDismissesKeyboard(.interactively)
+                .onPreferenceChange(TranscriptBottomEdge.self) { maxY in
+                    updateTailState(maxY: maxY, viewportHeight: viewport.size.height)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    jumpToLatestButton(proxy: proxy)
+                }
+                .onAppear { scrollToBottom(proxy: proxy, animated: false) }
+                .onChange(of: model.items.count) { _ in followTail(proxy: proxy) }
+                // A streaming draft changes many times a second: follow without
+                // animating, or the transcript would wobble while it writes.
+                .onChange(of: model.streamingText) { _ in followTail(proxy: proxy, animated: false) }
+                .onChange(of: model.isStreaming) { _ in followTail(proxy: proxy) }
+                .onChange(of: model.connectionState) { _ in followTail(proxy: proxy) }
+                .onChange(of: scrollRequests) { _ in followTail(proxy: proxy) }
+                // Cards interrupt: they are the reason the host is waiting.
+                .onChange(of: model.pendingApprovals.count) { _ in pinToTail(proxy: proxy) }
+                .onChange(of: model.pendingQuestions.count) { _ in pinToTail(proxy: proxy) }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("对话记录")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var transcriptBody: some View {
+        if model.items.isEmpty {
+            if model.isConnecting || model.isSending || !didLoad {
+                loadingRows
+            } else {
+                emptyConversation
+            }
+        } else {
+            ForEach(model.items) { item in
+                row(for: item)
+            }
+        }
+    }
+
+    private var loadingRows: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.l) {
+            SkeletonRow(lines: 2)
+            SkeletonRow(lines: 3)
+            SkeletonRow(lines: 2)
+        }
+        .padding(.top, DshSpacing.s)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在载入对话")
+    }
+
+    private var emptyConversation: some View {
+        EmptyStateView(
+            systemImage: "bubble.left.and.text.bubble.right",
+            title: "开始这一轮",
+            message: "在下面输入消息发给主机上的 DSH。回复会流式出现；需要审批或提问时，卡片会停在这里等你就地作答。"
+        )
+        .padding(.top, DshSpacing.xxl)
+    }
+
+    @ViewBuilder
+    private func row(for item: ChatItem) -> some View {
+        switch item.role {
+        case .user:
+            ChatUserBubble(item: item)
+        case .assistant:
+            ChatAssistantMessage(item: item)
+        case .tool:
+            ChatToolRow(item: item)
+        case .notice:
+            ChatNoticeRow(item: item)
+        }
+    }
+
+    /// The last pixel of the transcript; carries the tail-detection preference.
+    private var bottomAnchor: some View {
+        Color.clear
+            .frame(height: 1)
+            .id(ChatScroll.bottomAnchor)
+            .background(
+                GeometryReader { geometry in
+                    Color.clear.preference(
+                        key: TranscriptBottomEdge.self,
+                        value: geometry.frame(in: .named(ChatScroll.space)).maxY
+                    )
+                }
+            )
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var connectionBanner: some View {
+        switch model.connectionState {
+        case .connecting:
+            chatBanner(text: "正在连接主机…", tone: DshColor.busy, showsSpinner: true)
+        case .reconnecting:
+            chatBanner(text: "连接断开，正在重连…", tone: DshColor.busy, showsSpinner: true)
+        case .offline:
+            chatBanner(text: "主机离线，只能查看已有内容", tone: DshColor.textSecondary, showsSpinner: false)
+        case .connected, .idle, .unauthorized:
+            EmptyView()
+        }
+    }
+
+    private func chatBanner(text: String, tone: Color, showsSpinner: Bool) -> some View {
+        HStack(spacing: DshSpacing.s) {
+            if showsSpinner {
+                ProgressView().scaleEffect(0.8)
+            } else {
+                StatusDot(tone: tone)
+            }
+            Text(text)
+                .font(DshFont.footnote)
+                .foregroundColor(DshColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, DshSpacing.xs)
+        .accessibilityElement(children: .combine)
+    }
+
+    /// Approval and question cards, in arrival order, at the tail of the
+    /// transcript. They leave when the host request settles — this view never
+    /// decides that a card is gone.
+    @ViewBuilder
+    private var attentionCards: some View {
+        ForEach(model.pendingApprovals) { request in
+            ApprovalCard(request: request) { decision in
+                // Answer *this* card: several approvals can be pending at once,
+                // and `answer(_:)` alone settles the first one.
+                await model.answer(decision, for: request)
+            }
+            .transition(.opacity)
+        }
+        ForEach(model.pendingQuestions) { request in
+            QuestionCard(
+                request: request,
+                onAnswer: { answers in
+                    // One card per request: an answer settles *that* question,
+                    // not whichever one happens to be first.
+                    await model.answerQuestions(answers, for: request)
+                },
+                onReject: {
+                    await model.rejectQuestions(for: request)
+                }
+            )
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private func jumpToLatestButton(proxy: ScrollViewProxy) -> some View {
+        if !isAtBottom {
+            Button {
+                scrollToBottom(proxy: proxy, animated: true)
+            } label: {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 30, weight: .regular))
+                    .foregroundColor(DshColor.accent)
+                    .background(Circle().fill(DshColor.canvas).padding(3))
+                    .frame(width: DshMetrics.hitTarget, height: DshMetrics.hitTarget)
+            }
+            .padding(.trailing, DshSpacing.s)
+            .padding(.bottom, DshSpacing.s)
+            .accessibilityLabel("跳到最新消息")
+            .transition(.opacity)
+        }
+    }
+
+    // MARK: Composer
+
+    private var composerRegion: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.s) {
+            if let error = visibleError {
+                ErrorBanner(
+                    error: error,
+                    onRetry: { retry() },
+                    onDismiss: { dismissError() }
+                )
+                .transition(.opacity)
+            }
+            if let attachmentFailure {
+                ChatInlineWarning(text: attachmentFailure) {
+                    self.attachmentFailure = nil
+                }
+            }
+            if !model.attachments.isEmpty {
+                AttachmentStrip(attachments: $model.attachments, isEnabled: !model.isSending)
+            }
+            composerBar
+        }
+        .padding(.horizontal, DshSpacing.l)
+        .padding(.top, DshSpacing.s)
+        .padding(.bottom, DshSpacing.s)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) {
+            DshColor.hairline.frame(height: DshMetrics.hairline)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("输入区")
+    }
+
+    private var composerBar: some View {
+        HStack(alignment: .bottom, spacing: DshSpacing.s) {
+            AttachmentPicker(
+                attachments: $model.attachments,
+                isEnabled: !model.isSending,
+                onError: { message in attachmentFailure = message }
+            )
+
+            TextField("给主机发消息…", text: $draft, axis: .vertical)
+                .font(DshFont.body)
+                .lineLimit(1...6)
+                .focused($composerFocused)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, DshSpacing.m)
+                .padding(.vertical, 9)
+                .background(DshColor.well)
+                .clipShape(RoundedRectangle(cornerRadius: DshRadius.xl, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DshRadius.xl, style: .continuous)
+                        .strokeBorder(DshColor.hairline, lineWidth: 1)
+                )
+                .accessibilityLabel("消息输入框")
+                .accessibilityHint("输入消息后点发送。生成过程中发送会排队")
+
+            if model.isStreaming {
+                Button {
+                    stopStreaming()
+                } label: {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 30, weight: .regular))
+                        .foregroundColor(DshColor.danger)
+                        .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("停止生成")
+                .accessibilityHint("中断这一轮，已经生成的内容会保留")
+            }
+
+            Button {
+                submit()
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 30, weight: .regular))
+                    .foregroundColor(canSubmit ? DshColor.accent : DshColor.textTertiary)
+                    .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSubmit || isSubmitting)
+            .accessibilityLabel(model.isStreaming && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "排队发送"
+                : "发送")
+            .accessibilityHint(canSubmit ? "" : "先输入消息或添加附件")
+        }
+    }
+
+    // MARK: Toolbar
+
+    @ToolbarContentBuilder
+    private var toolbarItems: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            VStack(spacing: 1) {
+                HStack(spacing: DshSpacing.xs) {
+                    Text(displayTitle)
+                        .font(DshFont.headline)
+                        .foregroundColor(DshColor.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    DshBadge(text: host.displayName, tone: DshColor.textSecondary)
+                }
+                HStack(spacing: DshSpacing.xs) {
+                    StatusDot(tone: statusTone, size: 6)
+                    Text(statusLabel)
+                        .font(DshFont.caption2)
+                        .foregroundColor(DshColor.textSecondary)
+                        .lineLimit(1)
+                    if let modelName = model.selectedModel?.model, !modelName.isEmpty {
+                        Text("· \(modelName)")
+                            .font(DshFont.caption2)
+                            .foregroundColor(DshColor.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(displayTitle)，\(host.displayName)，\(statusLabel)")
+            .accessibilityAddTraits(.isHeader)
+        }
+
+        ToolbarItem(placement: .navigationBarTrailing) {
+            Menu {
+                Button {
+                    Task { await model.reload() }
+                } label: {
+                    Label("重新加载", systemImage: "arrow.clockwise")
+                }
+                Button {
+                    scrollRequests += 1
+                } label: {
+                    Label("跳到最新", systemImage: "arrow.down.to.line")
+                }
+                Button {
+                    UIPasteboard.general.string = sessionId
+                } label: {
+                    Label("复制会话 ID", systemImage: "number")
+                }
+                Divider()
+                NavigationLink(value: AppRoute.settings(host)) {
+                    Label("主机设置", systemImage: "gearshape")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(DshFont.body)
+                    .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
+            }
+            .accessibilityLabel("更多操作")
+        }
+    }
+
+    // MARK: Unauthorized state
+
+    private var needsPairing: Bool {
+        model.connectionState == .unauthorized || (model.lastError?.needsPairing ?? false)
+    }
+
+    private var rePairState: some View {
+        ScrollView {
+            EmptyStateView(
+                systemImage: "key.slash",
+                title: "需要重新配对",
+                message: "这台主机不认识本设备的凭据了，可能是令牌过期或在主机上被吊销。重新配对后即可继续。"
+            ) {
+                Button {
+                    router.startPairing(.manual, prefillOrigin: URL(string: host.id))
+                } label: {
+                    Label("重新配对", systemImage: "qrcode")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+            .padding(.top, DshSpacing.xxl)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: Derived state
+
+    private var displayTitle: String {
+        if let title = model.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        if let summaryTitle = model.sessions.first(where: { $0.id == sessionId })?.title {
+            let trimmed = summaryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return "会话"
+    }
+
+    private var statusLabel: String {
+        if model.isConnecting { return "正在连接…" }
+        switch model.connectionState {
+        case .connected:
+            if model.isStreaming { return "生成中…" }
+            if model.isSending { return "发送中…" }
+            return "已连接"
+        case .connecting:
+            return "正在连接…"
+        case .reconnecting:
+            return "重连中…"
+        case .offline:
+            return "离线"
+        case .unauthorized:
+            return "需重新配对"
+        case .idle:
+            return model.isReady ? "已连接" : "未连接"
+        }
+    }
+
+    private var statusTone: Color {
+        if model.isConnecting { return DshColor.busy }
+        switch model.connectionState {
+        case .connected:
+            return model.isStreaming ? DshColor.busy : DshColor.online
+        case .connecting, .reconnecting:
+            return DshColor.busy
+        case .unauthorized:
+            return DshColor.danger
+        case .offline, .idle:
+            return model.isReady ? DshColor.online : DshColor.offline
+        }
+    }
+
+    private var canSubmit: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty
+    }
+
+    private var visibleError: DshError? {
+        sendFailure ?? loadFailure ?? model.lastError
+    }
+
+    // MARK: Scrolling
+
+    private func updateTailState(maxY: CGFloat, viewportHeight: CGFloat) {
+        guard viewportHeight > 0, maxY.isFinite else { return }
+        let atBottom = maxY <= viewportHeight + ChatScroll.followSlop
+        if atBottom != isAtBottom {
+            // Not animated: this fires during layout.
+            isAtBottom = atBottom
+        }
+    }
+
+    /// Follows the tail, but only while the user is already there.
+    private func followTail(proxy: ScrollViewProxy, animated: Bool = true) {
+        guard isAtBottom else { return }
+        scrollToBottom(proxy: proxy, animated: animated)
+    }
+
+    /// Moves to the tail and re-enables following, even if the user scrolled up.
+    private func pinToTail(proxy: ScrollViewProxy) {
+        scrollToBottom(proxy: proxy, animated: true)
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        let scroll = { proxy.scrollTo(ChatScroll.bottomAnchor, anchor: .bottom) }
+        if animated && !reduceMotion {
+            withAnimation(.easeOut(duration: DshMotion.quick)) { scroll() }
+        } else {
+            scroll()
+        }
+    }
+
+    // MARK: Lifecycle
+
+    private func firstAppearance() async {
+        guard !didLoad else { return }
+        didLoad = true
+        do {
+            try await model.load()
+        } catch {
+            loadFailure = DshError.normalize(error)
+        }
+        await applyDefaultSelectionIfNeeded()
+        scrollRequests += 1
+    }
+
+    /// The app-level default model (chosen in Settings) is a *preference*: it is
+    /// applied only when the host has not restored a selection for this session,
+    /// so it never overrides an explicit choice made on another client.
+    private func applyDefaultSelectionIfNeeded() async {
+        guard !didApplyDefaultSelection else { return }
+        didApplyDefaultSelection = true
+        // Only on a live connection: `selectModel` reports failures through
+        // `lastError`, and a stale error banner after an offline load would be
+        // noise rather than information.
+        guard model.isReady,
+              model.selectedModel == nil,
+              let preference = DefaultModelPreference.load(hostId: host.id) else { return }
+        try? await model.selectModel(preference)
+    }
+
+    // MARK: Actions
+
+    private func submit() {
+        guard canSubmit, !isSubmitting, !model.isSending else { return }
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = model.attachments
+        sendFailure = nil
+        isSubmitting = true
+        Task {
+            do {
+                try await model.send(text: text, attachments: attachments)
+                draft = ""
+                model.clearAttachments()
+                scrollRequests += 1
+            } catch {
+                sendFailure = DshError.normalize(error)
+            }
+            isSubmitting = false
+        }
+    }
+
+    private func stopStreaming() {
+        Task { await model.stop() }
+    }
+
+    private func retry() {
+        if sendFailure != nil {
+            sendFailure = nil
+            submit()
+        } else if loadFailure != nil {
+            loadFailure = nil
+            Task {
+                do {
+                    try await model.load()
+                } catch {
+                    loadFailure = DshError.normalize(error)
+                }
+                scrollRequests += 1
+            }
+        } else {
+            Task { await model.reload() }
+        }
+    }
+
+    private func dismissError() {
+        if sendFailure != nil {
+            sendFailure = nil
+        } else if loadFailure != nil {
+            loadFailure = nil
+        } else {
+            model.dismissError()
+        }
+    }
+}
+
+// MARK: - Streaming text
+
+/// Prints the arrived text at a readable pace and keeps a tail cursor on it.
+///
+/// The host sends assistant text in irregular lumps. Showing a lump the moment
+/// it lands reads as stutter, so this view keeps `shown` (how many characters
+/// are visible) behind `text.count` and advances it on a 20 Hz tick:
+///
+/// * at least `minimumStep` characters per tick, so a slow model's last few
+///   characters still arrive promptly;
+/// * at most a sixth of the backlog per tick, so a burst is spread over ~6
+///   ticks instead of landing in one frame and vanishing.
+///
+/// When the item stops streaming the full text is shown at once, so the last
+/// word can never be held back by the pacer.
+private struct ChatStreamingText: View {
+    let text: String
+    let isStreaming: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shown = 0
+    @State private var cursorVisible = true
+    @State private var ticker = Timer.publish(every: 1.0 / 20.0, on: .main, in: .common).autoconnect()
+
+    private static let minimumStep = 2
+
+    private var visible: String {
+        guard shown < text.count else { return text }
+        return String(text.prefix(max(0, shown)))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.xs) {
+            MarkdownText(text: visible, isSelectable: false)
+                .overlay(alignment: .bottomLeading) {
+                    if isStreaming && !reduceMotion {
+                        tailCursor
+                    }
+                }
+            if isStreaming {
+                Text("正在生成")
+                    .font(DshFont.caption2)
+                    .foregroundColor(DshColor.textTertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(isStreaming ? "助手回复，正在生成" : "助手回复")
+        .onReceive(ticker) { _ in advance() }
+        .onAppear {
+            // A finished reply (or Reduce Motion) is shown in full at once; a
+            // live draft catches up through `advance()`.
+            if !isStreaming || reduceMotion {
+                shown = text.count
+            }
+        }
+        .onChange(of: isStreaming) { streaming in
+            if !streaming { shown = text.count }
+        }
+    }
+
+    private var tailCursor: some View {
+        Capsule(style: .continuous)
+            .fill(DshColor.accent)
+            .frame(width: 3, height: 16)
+            .opacity(cursorVisible ? 1 : 0.25)
+            .offset(x: 2, y: 3)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+                    cursorVisible = false
+                }
+            }
+            .accessibilityHidden(true)
+    }
+
+    private func advance() {
+        guard isStreaming, !reduceMotion else {
+            if shown != text.count { shown = text.count }
+            return
+        }
+        let target = text.count
+        if shown > target { shown = target }
+        let backlog = target - shown
+        guard backlog > 0 else { return }
+        let step = max(Self.minimumStep, Int((Double(backlog) / 6.0).rounded(.up)))
+        shown = min(target, shown + step)
+    }
+}
+
+// MARK: - Rows
+
+/// A message the user sent: right-aligned bubble, attachments beneath the text.
+private struct ChatUserBubble: View {
+    let item: ChatItem
+
+    private var text: String {
+        item.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            Spacer(minLength: DshSpacing.xxl)
+            VStack(alignment: .leading, spacing: DshSpacing.xs) {
+                if !text.isEmpty {
+                    Text(text)
+                        .font(DshFont.body)
+                        .foregroundColor(DshColor.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                if !item.attachments.isEmpty {
+                    ChatAttachmentChips(attachments: item.attachments)
+                }
+            }
+            .padding(.horizontal, DshSpacing.m)
+            .padding(.vertical, DshSpacing.s + 2)
+            .background(DshColor.bubbleBackground)
+            .clipShape(RoundedRectangle(cornerRadius: DshRadius.l, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: DshRadius.l, style: .continuous)
+                    .strokeBorder(DshColor.bubbleBorder, lineWidth: 1)
+            )
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        var parts: [String] = []
+        if !text.isEmpty { parts.append(text) }
+        if !item.attachments.isEmpty {
+            parts.append("\(item.attachments.count) 个附件")
+        }
+        if let time = item.time {
+            parts.append(RelativeTime.spoken(time))
+        }
+        return "我说：\(parts.joined(separator: "，"))"
+    }
+}
+
+/// One assistant message: optional collapsed reasoning, the body (paced while it
+/// streams), and an "interrupted" badge when the turn was stopped.
+private struct ChatAssistantMessage: View {
+    let item: ChatItem
+
+    @State private var reasoningExpanded = false
+
+    private var bodyText: String {
+        item.displayText
+    }
+
+    private var isThinking: Bool {
+        item.streaming && bodyText.isEmpty && !item.reasoning.isEmpty
+    }
+
+    private var isPreparing: Bool {
+        item.streaming && bodyText.isEmpty && item.reasoning.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.s) {
+            if !item.reasoning.isEmpty {
+                reasoningDisclosure
+            }
+
+            if isThinking {
+                HStack(spacing: DshSpacing.s) {
+                    ProgressView().scaleEffect(0.75)
+                    Text("正在思考…")
+                        .font(DshFont.footnote)
+                        .foregroundColor(DshColor.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("助手正在思考")
+            } else if isPreparing {
+                HStack(spacing: DshSpacing.s) {
+                    ProgressView().scaleEffect(0.75)
+                    Text("正在准备…")
+                        .font(DshFont.footnote)
+                        .foregroundColor(DshColor.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("助手正在准备回复")
+            }
+
+            if item.streaming {
+                ChatStreamingText(text: bodyText, isStreaming: true)
+            } else if !bodyText.isEmpty {
+                MarkdownText(text: bodyText, isSelectable: true)
+                    .opacity(item.interrupted ? 0.85 : 1)
+            }
+
+            if item.interrupted {
+                DshBadge(text: "已中断", tone: DshColor.warning)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var reasoningDisclosure: some View {
+        DisclosureGroup(isExpanded: $reasoningExpanded) {
+            Text(item.reasoning)
+                .font(DshFont.footnote)
+                .foregroundColor(DshColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, DshSpacing.xs)
+        } label: {
+            HStack(spacing: DshSpacing.xs) {
+                Image(systemName: "brain")
+                    .font(DshFont.caption)
+                Text(item.streaming ? "思考中…" : "思考过程")
+                    .font(DshFont.caption)
+                Spacer(minLength: 0)
+            }
+            .foregroundColor(DshColor.textTertiary)
+        }
+        .accessibilityLabel("思考过程")
+    }
+}
+
+/// One tool call, folded into a single line until tapped.
+private struct ChatToolRow: View {
+    let item: ChatItem
+
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.s) {
+            Button {
+                withAnimation(.easeOut(duration: DshMotion.quick)) {
+                    expanded.toggle()
+                }
+            } label: {
+                header
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilityTitle)
+            .accessibilityHint(expanded ? "收起调用详情" : "展开调用详情")
+            .accessibilityValue(item.toolStatus?.rawValue ?? "")
+
+            if expanded {
+                details
+            }
+        }
+        .padding(DshSpacing.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DshColor.card)
+        .clipShape(RoundedRectangle(cornerRadius: DshRadius.m, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DshRadius.m, style: .continuous)
+                .strokeBorder(DshColor.hairline, lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: DshSpacing.s) {
+            statusIcon
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.toolName ?? "工具")
+                    .font(DshFont.monoCallout)
+                    .foregroundColor(DshColor.text)
+                    .lineLimit(1)
+                if let preview = argumentPreview {
+                    Text(preview)
+                        .font(DshFont.caption)
+                        .foregroundColor(DshColor.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(statusLabel)
+                .font(DshFont.caption2)
+                .foregroundColor(statusTone)
+            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                .font(DshFont.caption2)
+                .foregroundColor(DshColor.textTertiary)
+        }
+        .contentShape(Rectangle())
+    }
+
+    /// No status yet (the call just appeared) reads as in-flight, like `running`.
+    private var isBusy: Bool {
+        guard let status = item.toolStatus else { return true }
+        switch status {
+        case .streaming, .running, .awaitingApproval: return true
+        case .succeeded, .failed, .denied, .cancelled: return false
+        }
+    }
+
+    @ViewBuilder
+    private var statusIcon: some View {
+        if isBusy {
+            ProgressView().scaleEffect(0.7)
+        } else if let symbol = statusSymbol {
+            Image(systemName: symbol)
+                .font(DshFont.caption)
+                .foregroundColor(statusTone)
+        }
+    }
+
+    private var statusSymbol: String? {
+        guard let status = item.toolStatus else { return nil }
+        switch status {
+        case .succeeded: return "checkmark.circle.fill"
+        case .failed: return "xmark.octagon.fill"
+        case .denied: return "hand.raised.fill"
+        case .cancelled: return "minus.circle.fill"
+        case .streaming, .running, .awaitingApproval: return nil
+        }
+    }
+
+    private var statusLabel: String {
+        guard let status = item.toolStatus else { return "运行中" }
+        switch status {
+        case .streaming, .running: return "运行中"
+        case .awaitingApproval: return "等待批准"
+        case .succeeded: return "完成"
+        case .failed: return "失败"
+        case .denied: return "被拒绝"
+        case .cancelled: return "已取消"
+        }
+    }
+
+    private var statusTone: Color {
+        guard let status = item.toolStatus else { return DshColor.busy }
+        switch status {
+        case .failed: return DshColor.danger
+        case .denied, .awaitingApproval: return DshColor.warning
+        case .succeeded: return DshColor.success
+        case .streaming, .running, .cancelled: return DshColor.textTertiary
+        }
+    }
+
+    /// A one-line hint about what the call is doing, read from the argument JSON
+    /// when the shape is one we know; otherwise the raw head of the payload.
+    private var argumentPreview: String? {
+        guard let raw = item.toolArguments?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        if let data = raw.data(using: .utf8), let value = try? JSONValue.decode(from: data) {
+            for key in ["command", "path", "file_path", "query", "url", "name", "prompt"] {
+                if let text = value.string(key)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    return text.replacingOccurrences(of: "\n", with: " ")
+                }
+            }
+            if let argv = value.array("command")?.compactMap({ $0.stringValue }), !argv.isEmpty {
+                return argv.joined(separator: " ")
+            }
+        }
+        return raw.count > 160 ? String(raw.prefix(160)) + "…" : raw
+    }
+
+    @ViewBuilder
+    private var details: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.s) {
+            if let arguments = item.toolArguments?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !arguments.isEmpty {
+                Text("参数")
+                    .font(DshFont.caption2)
+                    .foregroundColor(DshColor.textTertiary)
+                    .textCase(.uppercase)
+                MonoBlock(text: arguments, maxHeight: 200)
+            }
+            if let result = item.toolResult?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !result.isEmpty {
+                Text("结果")
+                    .font(DshFont.caption2)
+                    .foregroundColor(DshColor.textTertiary)
+                    .textCase(.uppercase)
+                MonoBlock(text: result, maxHeight: 260)
+            }
+            if let failure = item.failureMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !failure.isEmpty {
+                Text(failure)
+                    .font(DshFont.footnote)
+                    .foregroundColor(DshColor.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if item.toolArguments?.isEmpty ?? true, item.toolResult?.isEmpty ?? true,
+               item.failureMessage?.isEmpty ?? true {
+                Text("这次调用没有附带内容。")
+                    .font(DshFont.footnote)
+                    .foregroundColor(DshColor.textSecondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var accessibilityTitle: String {
+        var parts: [String] = ["工具调用", item.toolName ?? "工具"]
+        if let preview = argumentPreview { parts.append(preview) }
+        parts.append(statusLabel)
+        return parts.joined(separator: "，")
+    }
+}
+
+/// A system line ("已中断", "达到长度上限", …) and, when the host attached one, a
+/// failure message. Never a dead end: it reads as prose, not as an error banner.
+private struct ChatNoticeRow: View {
+    let item: ChatItem
+
+    var body: some View {
+        HStack(alignment: .top, spacing: DshSpacing.s) {
+            Image(systemName: symbol)
+                .font(DshFont.caption)
+                .foregroundColor(tone)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(DshFont.footnote)
+                .foregroundColor(DshColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, DshSpacing.m)
+        .padding(.vertical, DshSpacing.s)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tone.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: DshRadius.s, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+
+    private var text: String {
+        if let failure = item.failureMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !failure.isEmpty {
+            return failure
+        }
+        let body = item.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !body.isEmpty { return body }
+        switch item.noticeKind ?? "" {
+        case "error": return "这一轮出错了。"
+        case "aborted": return "这一轮已中断。"
+        case "interrupted": return "这一轮已中断。"
+        case "max-tokens": return "回复达到长度上限，可以继续让它说下去。"
+        case "blocked": return "这一步被安全策略拦住了。"
+        case "retry": return "正在重试…"
+        default: return "系统提示"
+        }
+    }
+
+    private var symbol: String {
+        switch item.noticeKind ?? "" {
+        case "error": return "exclamationmark.triangle.fill"
+        case "max-tokens": return "text.badge.xmark"
+        case "blocked": return "hand.raised.fill"
+        case "retry": return "arrow.clockwise"
+        case "aborted", "interrupted": return "stop.circle"
+        default: return "info.circle"
+        }
+    }
+
+    private var tone: Color {
+        switch item.noticeKind ?? "" {
+        case "error": return DshColor.danger
+        case "max-tokens", "blocked": return DshColor.warning
+        case "retry": return DshColor.busy
+        default: return DshColor.textTertiary
+        }
+    }
+}
+
+/// The live todo list the host agent maintains, folded to one line.
+private struct ChatTodoDisclosure: View {
+    let items: [TodoItem]
+
+    @State private var expanded = false
+
+    private var doneCount: Int {
+        items.filter { isDone($0.status) }.count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.s) {
+            Button {
+                withAnimation(.easeOut(duration: DshMotion.quick)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: DshSpacing.s) {
+                    Image(systemName: "checklist")
+                        .font(DshFont.subheadline)
+                        .foregroundColor(DshColor.textSecondary)
+                    Text("待办 \(doneCount)/\(items.count)")
+                        .font(DshFont.subheadlineEmphasized)
+                        .foregroundColor(DshColor.text)
+                    Spacer(minLength: 0)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(DshFont.caption2)
+                        .foregroundColor(DshColor.textTertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("待办事项，\(items.count) 项，已完成 \(doneCount) 项")
+            .accessibilityHint(expanded ? "收起待办" : "展开待办")
+
+            if expanded {
+                VStack(alignment: .leading, spacing: DshSpacing.s) {
+                    ForEach(items) { todo in
+                        HStack(alignment: .top, spacing: DshSpacing.s) {
+                            Image(systemName: symbol(for: todo.status))
+                                .font(DshFont.footnote)
+                                .foregroundColor(tone(for: todo.status))
+                                .accessibilityHidden(true)
+                            Text(todo.text)
+                                .font(DshFont.footnote)
+                                .foregroundColor(isDone(todo.status) ? DshColor.textSecondary : DshColor.text)
+                                .strikethrough(isDone(todo.status))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(todo.text)
+                        .accessibilityValue(spokenStatus(todo.status))
+                    }
+                }
+            }
+        }
+        .padding(DshSpacing.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DshColor.card)
+        .clipShape(RoundedRectangle(cornerRadius: DshRadius.m, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DshRadius.m, style: .continuous)
+                .strokeBorder(DshColor.hairline, lineWidth: 1)
+        )
+    }
+
+    private func isDone(_ status: String) -> Bool {
+        let value = status.lowercased()
+        return value.contains("done") || value.contains("complete") || value.contains("finish")
+    }
+
+    private func isActive(_ status: String) -> Bool {
+        let value = status.lowercased()
+        return value.contains("progress") || value.contains("active") || value.contains("running") || value.contains("doing")
+    }
+
+    private func symbol(for status: String) -> String {
+        if isDone(status) { return "checkmark.circle.fill" }
+        if isActive(status) { return "circle.dotted" }
+        return "circle"
+    }
+
+    private func tone(for status: String) -> Color {
+        if isDone(status) { return DshColor.success }
+        if isActive(status) { return DshColor.busy }
+        return DshColor.textTertiary
+    }
+
+    private func spokenStatus(_ status: String) -> String {
+        if isDone(status) { return "已完成" }
+        if isActive(status) { return "进行中" }
+        return "待开始"
+    }
+}
+
+/// Attachments shown on a user row: read-only chips (the composer owns editing).
+private struct ChatAttachmentChips: View {
+    let attachments: [ChatAttachment]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.xxs) {
+            ForEach(attachments) { attachment in
+                HStack(spacing: DshSpacing.xs) {
+                    Image(systemName: attachment.kind == .image ? "photo" : "doc")
+                        .font(DshFont.caption2)
+                        .foregroundColor(DshColor.textSecondary)
+                        .accessibilityHidden(true)
+                    Text(attachment.name)
+                        .font(DshFont.caption)
+                        .foregroundColor(DshColor.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(attachment.byteCount), countStyle: .file))
+                        .font(DshFont.monoCaption2)
+                        .foregroundColor(DshColor.textTertiary)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("附件 \(attachment.name)")
+            }
+        }
+    }
+}
+
+/// An inline, dismissible warning with no retry (attachment problems are fixed by
+/// picking again, not by retrying).
+private struct ChatInlineWarning: View {
+    let text: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: DshSpacing.s) {
+            Image(systemName: "exclamationmark.circle")
+                .font(DshFont.caption)
+                .foregroundColor(DshColor.warning)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(DshFont.footnote)
+                .foregroundColor(DshColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(DshFont.caption2)
+                    .foregroundColor(DshColor.textTertiary)
+                    .frame(width: 32, height: 32)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+        }
+        .padding(.horizontal, DshSpacing.m)
+        .padding(.vertical, DshSpacing.s)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DshColor.well)
+        .clipShape(RoundedRectangle(cornerRadius: DshRadius.m, style: .continuous))
+        .accessibilityElement(children: .contain)
+    }
+}

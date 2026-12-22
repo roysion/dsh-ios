@@ -5,6 +5,11 @@
 // `NavigationStack`, `dshios://pair?…` URL handling (scan → pair → go to the
 // host's sessions), and a scene-phase hook that reconnects after backgrounding.
 //
+// The app is sideloaded as an unsigned IPA, so there is no App Store
+// auto-update: `UpdateCoordinator` adds a GitHub-Release update flow (banner,
+// download with byte progress, automatic share sheet) that is installed on the
+// root view here with `.updateFlow(_:)`.
+//
 // Everything the UI needs from the core layer is declared in `Core/`; this file
 // only wires it up.
 
@@ -18,6 +23,9 @@ struct DshIOSApp: App {
     /// all hang off it.
     @StateObject private var store = HostStore()
     @StateObject private var router = AppRouter()
+    /// One update state machine for the process: the root banner, the automatic
+    /// share sheet and the settings section all read this instance.
+    @StateObject private var updates = UpdateCoordinator.shared
 
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw: String = AppearanceMode.system.rawValue
 
@@ -28,6 +36,7 @@ struct DshIOSApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(store: store, router: router)
+                .updateFlow(updates)
                 .preferredColorScheme(appearance.colorScheme)
                 .onOpenURL { url in
                     router.open(url: url)

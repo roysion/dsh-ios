@@ -9,13 +9,19 @@ interface for both halves is `docs/CONTRACT.md` in the repository.
 
 - **Settings → iOS access** — a settings page that shows the listener and TLS
   readout, opens a pairing window with a scannable QR code, and lists paired
-  devices with search, paging, last-seen time, revoke, and reset.
+  devices with search, paging, last-seen time, revoke, and reset. A **Network**
+  card picks the listen profile, the address the QR code carries, and shows the
+  mDNS state.
 - **A management API** on the DSH webserver under `/api/ios-access`, reachable
   from the loopback owner only: `pairing/open`, `devices`, `devices/revoke`,
-  `devices/reset`, `health`.
+  `devices/reset`, `health`, `network`, `network/select`.
 - **Its own listener** (default `127.0.0.1:3445`) for the app: `/ios/health`,
   `/ios/auth/{pair,renew,probe,logout}`, and a reverse proxy for everything
   else, including a byte-for-byte relay of the `/api/remote.mux` WebSocket.
+- **Three reachability profiles** (CONTRACT.md §8) — LAN with TLS, a
+  Tailscale/ZeroTier overlay, or loopback behind the operator's own HTTPS
+  reverse proxy — with DNS-SD (`_dships._tcp`) advertising when the platform
+  offers it.
 
 ## Install and enable
 
@@ -30,11 +36,15 @@ State lives under `<dshHome>/ios-access/`:
 ```
 ios-access/
   devices/<deviceId>.json   one file per paired device
+  settings.json             the reachability selection (owner-only, 0600)
 ```
 
-`pairing.json` and `settings.json` are reserved by the contract and are not
-written by this version: the pairing window is intentionally memory-only, and
-configuration is the row in `cordis.patch.yml` rather than a private file.
+`pairing.json` is reserved by the contract and is not written: the pairing
+window is intentionally memory-only. `settings.json` holds only the last
+selection made in Settings → iOS access (`version`, `profile.mode`,
+`profile.bindAddress`, `profile.publicOrigin`, `updatedAt`); it is what makes a
+selection outlive the process. The row in `cordis.patch.yml` stays the source
+of every other value.
 
 ## Configuration
 
@@ -49,6 +59,10 @@ ones the patch writes.
 | `lanMode` | `false` | Required for a non-loopback listener; also requires `tls.mode: provided` and a named `trustedAuthorities` entry |
 | `trustedAuthorities` | `[]` | The authorities a phone uses to reach the listener; the first one becomes the pairing origin in LAN mode |
 | `tls` | `{ mode: 'disabled' }` | `disabled` is allowed on a loopback listener only; `provided` needs absolute `certFile` and `keyFile` |
+| `mode` | `lan` | Reachability profile: `lan`, `overlay` or `reverse-proxy`; **when set, it owns the bind address and ignores `listenHost`/`lanMode`** |
+| `bindAddress` | `127.0.0.1` | Concrete literal the profile binds; never `0.0.0.0`, `::`, `*` or a zoned address |
+| `publicOrigin` | `null` | Reverse-proxy mode only: the `https://host[:port]` origin the phone dials |
+| `mdns` | `{ enabled: false, label: null }` | Advertise `_dships._tcp`; `label: null` derives the host label from the OS hostname |
 | `pairingTtlMs` | `120000` | Pairing window lifetime, 10 000–600 000 |
 | `deviceTtlMs` | `7776000000` | Absolute device lifetime (90 days) |
 | `sessionTtlMs` | `28800000` | Session lifetime (8 h); may not exceed `deviceTtlMs` |
@@ -65,6 +79,55 @@ ones the patch writes.
 boot and no implicit cap. Only an explicit number is enforced, and then the
 pairing answer is `409 DEVICE_CAPACITY` — never the contract's forbidden
 `DEVICE_LIMIT`.
+
+`mode`/`bindAddress`/`publicOrigin` are omitted from `cordis.patch.yml` on
+purpose: a fresh install keeps the loopback default, and a selection made in the
+settings page is stored in `settings.json`. A hand-written row is honoured too
+and overrides that file at boot; an unusable persisted selection (for example a
+LAN profile whose TLS files were removed) is logged and ignored rather than
+leaving the host unreachable.
+
+## Reachability (CONTRACT.md §8)
+
+The plugin needs no platform-specific code: it runs identically on Windows,
+Linux, Docker, Synology DSM, fnOS and macOS, and only the way the phone finds
+the machine differs. That difference is one **listen profile**:
+
+| Mode | Listener | Pairing origin | TLS |
+|---|---|---|---|
+| `lan` | the chosen LAN address (default loopback) | that address | required off loopback: the device token must not cross the LAN in clear text |
+| `overlay` | the chosen Tailscale/ZeroTier address | that address | optional on a recognised overlay range, because the overlay encrypts the hop; required on any other address |
+| `reverse-proxy` | loopback only | `publicOrigin` | terminated by the operator's proxy; the listener stays plaintext on loopback |
+
+`GET /api/ios-access/network` returns the candidate addresses (non-loopback
+IPv4/IPv6, classified `lan`, `tailscale` from `100.64.0.0/10`, `zerotier` from
+`10.147.0.0/16` or a `zt*` interface, `docker` from `172.17–31.*` on
+`docker0`/`br-*`, else `other`), the current profile and origin, the mDNS state,
+and the authorities the trusted-host fence needs. Preference order for the
+default is Tailscale, LAN, ZeroTier, other, Docker, IPv4 first.
+
+`POST /api/ios-access/network/select` with `{ mode, bindAddress, publicOrigin? }`
+validates the selection, rebinds the listener (restoring the previous bind if
+the new one fails with `409 REBIND_FAILED`), persists it, updates
+`connection.trustedHosts`, and restarts discovery. Every rejection is
+`400 BAD_REQUEST` with a message naming the field.
+
+DSH validates `connection.trustedHosts` at load and exposes no setter, so the
+live update replaces the contents of the validated array in place: entries the
+operator configured are never removed, and only the entries this plugin added
+are withdrawn on the next selection. When the array is not reachable (a future
+DSH that wraps it), the answer carries `trustedHosts.restartRequired: true` and
+the required authorities, and the settings page shows the restart hint instead
+of pretending the fence changed.
+
+Discovery publishes `_dships._tcp` with TXT `{v:1, iid:<instanceId>,
+name:<host label>}`, an SRV record to the bound address and port, and A/AAAA
+records. `avahi-publish-service` (Linux, DSM, fnOS) and `dns-sd` (macOS,
+Windows with Bonjour) are preferred when they are on `PATH`; otherwise a
+dependency-free responder joins `224.0.0.251:5353`, answers PTR/SRV/TXT/A
+questions, re-announces before the TTL lapses, and sends a TTL-0 goodbye on
+disable or shutdown. `mode=reverse-proxy` publishes nothing, because there is no
+LAN address a phone could use.
 
 ## Pairing
 
@@ -105,6 +168,17 @@ cancel pairing.
 - **LAN.** A non-loopback listener is refused without `lanMode: true`, a concrete
   address, TLS, and a named authority, because the device token must not cross
   the LAN in clear text.
+- **Overlay.** A plaintext listener is accepted only on an address that belongs
+  to a Tailscale or ZeroTier range, where the transport is already encrypted;
+  every other address needs `tls.mode: provided`. The distinction is enforced on
+  the address value, so renaming an interface cannot downgrade it.
+- **Reverse proxy.** The listener stays on loopback and the profile requires an
+  `https` public origin without credentials, a path, a query or a fragment. The
+  proxy, not the plugin, is the TLS endpoint; the plugin never trusts
+  `X-Forwarded-*` headers for admission.
+- **Host fence.** Every authority a profile adds to `connection.trustedHosts` is
+  a bare canonical `host[:port]`; DSH validates the same spelling at load, and
+  the adapter reuses it, so a typo fails loudly instead of widening the fence.
 
 ## Limitations
 
@@ -127,6 +201,20 @@ cancel pairing.
   device directory, so they do not appear in DSH's own device list.
 - **One pairing window.** A second operator opening a window replaces the first;
   there is no per-operator queue.
+- **`tls.mode: managed` is reserved, not implemented.** A fresh certificate is
+  never provisioned or renewed; `provided` (your PEM files) and a reverse proxy
+  that terminates TLS are the two supported answers.
+- **The trusted-host update is a best-effort live patch.** DSH 0.3.0-rc.2 reads
+  the validated `connection.trustedHosts` array on every request but offers no
+  setter; the plugin replaces that array's contents. A DSH release that hides
+  the array degrades to `trustedHosts.restartRequired: true` plus the list to
+  paste into the connection row — never a silent allow.
+- **mDNS is platform-dependent.** The internal responder needs one external IPv4
+  interface, a free UDP 5353 and multicast on that link; IPv6-only hosts fall
+  back to a manual address. On macOS the app's Local Network permission and on
+  Windows an installed Bonjour determine whether discovery works at all. None of
+  that is observable from the plugin, so `GET /network` reports the detected
+  provider and the reason discovery is off instead of guessing.
 - **Unverified at runtime.** The browser rendering of the settings page and the
   `/connect` exchange against a live DSH were not exercised here; see the test
   suite for what is verified.
@@ -150,5 +238,10 @@ quarantine, atomic 0600 writes, digest-only storage), the pairing window,
 the rate limiter's fail-closed table, QR structural invariants plus a
 module-for-module reference vector, the proxy's header handling and upgrade
 allowlist, the management and client endpoints end to end against a fake DSH,
-and the client module's slot registration and dictionary parity with
-`locale/*.json`.
+the address inventory and mDNS detection with injected interface tables and a
+PATH lookup double, profile validation and origin/trust derivation, the DNS-SD
+encoder against a hand-derived byte vector (PTR/SRV/TXT/A, compression, query
+answers, TTL-0 goodbye, publisher-CLI delegation), the network routes including
+a real listener rebind and a failed-rebind restore, `settings.json` persistence
+and corruption handling, and the client module's slot registration and
+dictionary parity with `locale/*.json`.

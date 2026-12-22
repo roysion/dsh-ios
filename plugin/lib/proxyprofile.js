@@ -120,13 +120,16 @@ export function resolveProfile(input = {}) {
     throw new Error(`mode must be one of ${PROFILE_MODES.map((entry) => `"${entry}"`).join(', ')}`)
   }
   const bindAddress = input.bindAddress ?? PROFILE_DEFAULTS.bindAddress
+  if (bindAddress === '*') {
+    throw new Error('bindAddress must name one interface; 0.0.0.0, :: and * would expose the listener on every interface')
+  }
   if (typeof bindAddress !== 'string' || isIP(bindAddress) === 0) {
     throw new Error('bindAddress must be one concrete IPv4 or IPv6 address literal')
   }
   if (bindAddress.includes('%')) {
     throw new Error('bindAddress must not carry a zone index; choose the address without %interface')
   }
-  if (bindAddress === '*' || isWildcardHost(bindAddress)) {
+  if (isWildcardHost(bindAddress)) {
     throw new Error('bindAddress must name one interface; 0.0.0.0, :: and * would expose the listener on every interface')
   }
   const listenPort = input.listenPort ?? PROFILE_DEFAULTS.listenPort

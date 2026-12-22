@@ -25,6 +25,17 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 
+	<!-- In-app update flow: the downloaded, verified sideloadable IPA is copied
+	     into Documents/Updates by the "在文件中显示" action, and these two keys
+	     are what makes that copy browsable in the Files app ("On My iPhone" →
+	     DSH → Updates) after the share sheet has been dismissed. The app is
+	     distributed as an unsigned IPA, so re-signing and re-installing is the
+	     normal update path (see docs/INSTALL.md). -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+
 	<!-- Pairing links: dshios://pair?o=…&amp;i=…&amp;k=dsh1.… -->
 	<key>CFBundleURLTypes</key>
 	<array>

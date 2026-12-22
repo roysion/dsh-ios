@@ -165,6 +165,11 @@ export function createNetworkController({
   let queue = Promise.resolve()
 
   const port = () => {
+    // The manager and the test harness record the bound port here; the socket
+    // address is only a fallback, because a rebind may have moved the listener
+    // behind a stand-in that no longer owns `app.server`.
+    const recorded = app.listen?.port
+    if (typeof recorded === 'number' && recorded > 0) return recorded
     const address = app.server?.address?.()
     if (typeof address === 'object' && address !== null && typeof address.port === 'number' && address.port !== 0) {
       return address.port
@@ -270,12 +275,6 @@ export function createNetworkController({
     return trustedHostsState()
   }
 
-  const setListen = (next) => {
-    const boundPort = port()
-    app.listen.host = next.bindAddress
-    app.listen.port = boundPort
-  }
-
   const profileState = () => ({
     mode: profile.mode,
     bindAddress: profile.bindAddress,
@@ -324,7 +323,7 @@ export function createNetworkController({
     let publicOrigin = body.publicOrigin
     if (publicOrigin === undefined && mode === 'reverse-proxy') publicOrigin = profile.publicOrigin
     if (mode !== 'reverse-proxy') publicOrigin = null
-    const next = resolveProfile({
+    let next = resolveProfile({
       mode,
       bindAddress,
       listenPort: config.listenPort,
@@ -346,8 +345,21 @@ export function createNetworkController({
         )
       }
     }
+    // A port-0 row asks the OS for a port, so the authority only exists after
+    // the bind; rebuilding the profile keeps trustedHosts and the QR in step
+    // with the port the listener actually holds.
+    const effectivePort = config.listenPort === 0 ? (bound.port ?? port()) : config.listenPort
+    if (effectivePort !== next.listenPort) {
+      next = resolveProfile({
+        mode,
+        bindAddress,
+        listenPort: effectivePort,
+        publicOrigin,
+        tls: config.tls,
+        kind: candidate?.kind,
+      })
+    }
     profile = next
-    setListen(next)
     app.listen.host = bound.host ?? next.bindAddress
     app.listen.port = bound.port ?? app.listen.port
     try {
@@ -367,6 +379,10 @@ export function createNetworkController({
   return {
     /** The current frozen profile. */
     get profile() { return profile },
+    /** The origin the phone is told to dial (public for reverse-proxy mode). */
+    origin: () => originWithPort(profile, port()),
+    /** Alias used by the pairing reply; identical to {@link origin}. */
+    pairOrigin: () => originWithPort(profile, port()),
     candidates,
     state,
     syncTrustedHosts,

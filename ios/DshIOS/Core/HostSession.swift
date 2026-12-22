@@ -1,0 +1,488 @@
+import Combine
+import Foundation
+
+/// One Host connection: the owner of the socket, the `$events` generation and
+/// the per-host session list.
+///
+/// Lifecycle (CONTRACT §5.4):
+/// * ``connect()`` opens the WebSocket, opens `$events` and returns **after**
+///   its `ready` item (the 15 s ready deadline lives in ``EventsStream``).
+/// * Every loss starts a supervised reconnect: 0.5/1/2/4/8/10 s caps with
+///   50–100 % jitter. Each attempt opens a fresh socket **and a fresh `$events`
+///   generation**; every logical stream is reopened per generation by its
+///   consumer (``openStream(method:args:)`` always targets the current socket).
+/// * Calls are never replayed across sockets: a call made while not ready
+///   throws, it does not queue behind the reconnect. The `clientId` of a
+///   generation is the only thing `$events/result` may use, and a stale one is
+///   retried by ``EventsStream`` at most twice.
+///
+/// The class is `@MainActor` because the UI observes ``sessions``/``state``;
+/// the transport members the frozen `RpcTransport` protocol needs are
+/// `nonisolated` delegations to the `Sendable` socket objects.
+@MainActor
+public final class HostSession: ObservableObject, Identifiable, RpcTransport {
+    // MARK: Identity
+
+    public let id: String
+    public let host: HostRef
+    /// Canonical origin; the same string as ``HostRef/id``.
+    public let origin: URL
+
+    /// Durable credential, `nil` for a host added by address but not paired yet.
+    public let credential: HostCredential?
+
+    // MARK: Transport
+
+    public let auth: DeviceAuthClient
+    public let carrier: HttpCarrier
+    public let mux: MuxSocket
+    public let eventsStream: EventsStream
+    public let api: SessionApi
+
+    // MARK: Observable state
+
+    @Published public private(set) var state: HostConnectionState
+    @Published public private(set) var sessions: [SessionSummary]
+    @Published public private(set) var lastError: DshError?
+    /// Monotonic connection generation counter; `0` before the first ready.
+    @Published public private(set) var generation: Int
+    /// Last moment this host answered (health check or ready).
+    @Published public private(set) var lastSeen: Date?
+
+    /// Reconnect backoff caps (CONTRACT §5.4).
+    public static let backoffCaps: [TimeInterval] = [0.5, 1, 2, 4, 8, 10]
+    /// Jitter range applied on top of a cap: 50–100 % of the cap.
+    public static let jitterRange: ClosedRange<Double> = 0.5...1.0
+
+    // MARK: Internals
+
+    private var supervisor: Task<Void, Never>?
+    private var lossWaiters: [CheckedContinuation<Void, Never>] = []
+    private var eventObservation: Task<Void, Never>?
+
+    /// Whether this host holds a device token that can open a connection.
+    public var hasCredential: Bool {
+        guard let credential else { return false }
+        return !credential.deviceToken.isEmpty && !credential.deviceId.isEmpty
+    }
+
+    /// The current generation's `clientId`, or `nil` while not ready.
+    public var clientId: String? { eventsStream.currentClientId }
+
+    /// Whether a generation is ready right now.
+    public var isConnected: Bool { state == .connected && eventsStream.isReady }
+
+    /// Whether the device token is gone/refused and pairing is required.
+    public var needsPairing: Bool { state == .unauthorized }
+
+    public init(host: HostRef, credential: HostCredential?) {
+        let origin = URL(string: host.id) ?? URL(fileURLWithPath: "/")
+        // A host added by address has no device token yet. The auth client still
+        // exists (so nothing downstream is optional) but every request fails
+        // with `needsPairing` until the user pairs.
+        let authCredential = credential ?? HostCredential(
+            origin: origin,
+            instanceId: "",
+            deviceId: "",
+            deviceToken: "",
+            label: host.name ?? "iOS")
+
+        let authClient = DeviceAuthClient(credential: authCredential)
+        let muxSocket = MuxSocket(origin: origin, auth: authClient)
+        let httpCarrier = HttpCarrier(origin: origin, auth: authClient)
+        let events = EventsStream(mux: muxSocket, sender: httpCarrier)
+
+        self.id = host.id
+        self.host = host
+        self.origin = origin
+        self.credential = credential
+        self.auth = authClient
+        self.mux = muxSocket
+        self.carrier = httpCarrier
+        self.eventsStream = events
+        self.api = SessionApi(transport: httpCarrier, uploader: httpCarrier)
+        self.state = credential == nil ? .unauthorized : .idle
+        self.sessions = []
+        self.lastError = nil
+        self.generation = 0
+        self.lastSeen = nil
+
+        installHandlers()
+        startObservingEvents()
+    }
+
+    // MARK: RpcTransport
+
+    /// One unary call. Never replayed across sockets: it throws while the
+    /// connection is not ready.
+    public nonisolated func call<T: Decodable>(_ method: String, _ args: [String: JSONValue]) async throws -> T {
+        let value = try await carrier.callJSON(method, args, timeout: nil)
+        return try value.decode(as: T.self)
+    }
+
+    /// Opens a logical stream on the current socket. Consumers reopen it after
+    /// every `ready` (a stream never survives a generation).
+    public nonisolated func openStream(method: String, args: [String: JSONValue]) -> AsyncThrowingStream<JSONValue, Error> {
+        mux.openStream(method: method, args: args)
+    }
+
+    /// The broadcast of every `$events` item; each access is a subscription.
+    public nonisolated var events: AsyncStream<HostEvent> { eventsStream.events }
+
+    /// Releases the socket and finishes the event bus (permanent; use
+    /// ``connect()`` again only for a store that keeps the host).
+    public nonisolated func disconnect() {
+        mux.disconnect()
+        eventsStream.close()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.supervisor?.cancel()
+            self.supervisor = nil
+            self.eventObservation?.cancel()
+            self.eventObservation = nil
+            self.resumeLossWaiters()
+            self.state = .idle
+        }
+    }
+
+    // MARK: Connecting
+
+    /// Opens the socket and `$events`, returning after `ready`.
+    public func connect() async throws {
+        if state == .connected, eventsStream.isReady { return }
+        guard hasCredential else {
+            state = .unauthorized
+            let failure = DshError.needsPairing(
+                message: "this host is not paired yet; pair it from the host list")
+            lastError = failure
+            throw failure
+        }
+        supervisor?.cancel()
+        supervisor = nil
+        resumeLossWaiters()
+        state = .connecting
+        lastError = nil
+        do {
+            try await establishGeneration()
+            state = .connected
+            lastSeen = Date()
+            startSupervisor()
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            state = failure.needsPairing ? .unauthorized : .offline
+            throw failure
+        }
+    }
+
+    /// Connects if needed; failures are recorded in ``lastError``, not thrown.
+    public func connectIfNeeded() async {
+        if state == .connected, eventsStream.isReady { return }
+        do {
+            try await connect()
+        } catch {
+            // `connect()` already published the failure.
+        }
+    }
+
+    /// One full generation: socket, then `$events` ready.
+    private func establishGeneration() async throws {
+        guard hasCredential else {
+            throw DshError.needsPairing(message: "this host is not paired yet")
+        }
+        try await mux.connect()
+        _ = try await eventsStream.open()
+        generation += 1
+        // A reconnect may face a different Host composition (upgrade/restart),
+        // so capability knowledge is re-learned per generation.
+        api.resetCapabilities()
+    }
+
+    // MARK: Reconnect supervision
+
+    private func startSupervisor() {
+        guard supervisor == nil else { return }
+        supervisor = Task { [weak self] in
+            while true {
+                guard let self else { return }
+                if Task.isCancelled { return }
+                await self.waitForLoss()
+                if Task.isCancelled { return }
+                await self.reconnectUntilReady()
+                if Task.isCancelled { return }
+            }
+        }
+    }
+
+    private func waitForLoss() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lossWaiters.append(continuation)
+        }
+    }
+
+    private func resumeLossWaiters() {
+        let waiters = lossWaiters
+        lossWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Backoff delay for `attempt` (0-based): cap × random(0.5…1.0).
+    public static func backoffDelay(
+        attempt: Int,
+        jitter: ClosedRange<Double> = HostSession.jitterRange
+    ) -> TimeInterval {
+        let index = min(max(attempt, 0), backoffCaps.count - 1)
+        return backoffCaps[index] * Double.random(in: jitter)
+    }
+
+    private func reconnectUntilReady() async {
+        if state == .unauthorized { return }
+        var attempt = 0
+        while !Task.isCancelled {
+            state = .reconnecting
+            let delay = HostSession.backoffDelay(attempt: attempt)
+            do {
+                try await Task.sleep(nanoseconds: UInt64(max(delay, 0.01) * 1_000_000_000))
+            } catch {
+                return
+            }
+            if Task.isCancelled { return }
+            do {
+                try await establishGeneration()
+                state = .connected
+                lastError = nil
+                lastSeen = Date()
+                return
+            } catch {
+                let failure = DshError.normalize(error)
+                lastError = failure
+                if failure.needsPairing {
+                    state = .unauthorized
+                    supervisor?.cancel()
+                    supervisor = nil
+                    return
+                }
+                attempt = min(attempt + 1, HostSession.backoffCaps.count - 1)
+            }
+        }
+    }
+
+    // MARK: Loss handling
+
+    private func installHandlers() {
+        mux.setLossHandler { [weak self] error in
+            Task { @MainActor in
+                self?.handleLoss(error)
+            }
+        }
+        eventsStream.setLossHandler { [weak self] error in
+            Task { @MainActor in
+                self?.handleLoss(error)
+            }
+        }
+    }
+
+    private func handleLoss(_ error: DshError) {
+        guard state != .idle else { return }
+        lastError = error
+        if error.needsPairing {
+            state = .unauthorized
+            supervisor?.cancel()
+            supervisor = nil
+            resumeLossWaiters()
+            return
+        }
+        if state == .connected || state == .connecting {
+            state = .reconnecting
+        }
+        resumeLossWaiters()
+    }
+
+    // MARK: `$events` forwarding
+
+    private func startObservingEvents() {
+        guard eventObservation == nil else { return }
+        let stream = eventsStream.events
+        eventObservation = Task { [weak self] in
+            for await event in stream {
+                guard let self else { return }
+                self.apply(event)
+                if Task.isCancelled { return }
+            }
+        }
+    }
+
+    private func apply(_ event: HostEvent) {
+        switch event {
+        case .ready:
+            state = .connected
+            lastSeen = Date()
+        case .emit(let value):
+            applyEmit(value)
+        case .lost(let error):
+            // The socket/`$events` loss handlers own the state machine; keep the
+            // first reason for diagnostics without fighting the reconnect.
+            if lastError == nil { lastError = DshError.normalize(error) }
+        case .approval, .question, .cancelled:
+            break
+        }
+    }
+
+    private func applyEmit(_ value: JSONValue) {
+        guard let name = value.string("event") else { return }
+        let args = value.array("args") ?? []
+        switch name {
+        case "api-session/added":
+            guard let first = args.first,
+                  let summary = try? first.decode(as: SessionSummary.self),
+                  !summary.id.isEmpty else { return }
+            upsert(summary)
+        case "api-session/removed":
+            guard let sessionId = args.first?.stringValue else { return }
+            sessions.removeAll { $0.id == sessionId }
+        case "api-session/status":
+            guard let sessionId = args.first?.stringValue, args.count > 1,
+                  let running = args[1].boolValue else { return }
+            if let index = sessions.firstIndex(where: { $0.id == sessionId }) {
+                sessions[index].running = running
+            }
+        case "api-session/activity":
+            guard let sessionId = args.first?.stringValue else { return }
+            let updated = args.count > 1 ? args[1].doubleValue : nil
+            if let index = sessions.firstIndex(where: { $0.id == sessionId }) {
+                if let updated {
+                    sessions[index].updatedAt = Date(timeIntervalSince1970: updated / 1000)
+                }
+                sessions[index].running = true
+            }
+        case "api-session/error":
+            guard let sessionId = args.first?.stringValue else { return }
+            let message = args.count > 1 ? (args[1].stringValue ?? "") : ""
+            if !message.isEmpty {
+                lastError = DshError(code: DshError.Code.serverInternal, message: message)
+            }
+            if let index = sessions.firstIndex(where: { $0.id == sessionId }) {
+                sessions[index].running = false
+            }
+        default:
+            break
+        }
+    }
+
+    private func upsert(_ summary: SessionSummary) {
+        if let index = sessions.firstIndex(where: { $0.id == summary.id }) {
+            sessions[index] = summary
+        } else {
+            sessions.insert(summary, at: 0)
+        }
+    }
+
+    // MARK: Sessions
+
+    /// Reloads the session list, connecting first when needed.
+    public func refresh() async {
+        await connectIfNeeded()
+        guard hasCredential else {
+            state = .unauthorized
+            return
+        }
+        guard state == .connected else { return }
+        do {
+            sessions = try await api.listSessions()
+            lastError = nil
+            lastSeen = Date()
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            if failure.needsPairing { state = .unauthorized }
+        }
+    }
+
+    /// Like ``refresh()`` but throws the failure to the caller.
+    public func loadSessions() async throws {
+        await connectIfNeeded()
+        do {
+            sessions = try await api.listSessions()
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            throw failure
+        }
+    }
+
+    /// `session/create`; the new session is inserted into ``sessions``.
+    public func createSession() async throws -> SessionSummary {
+        await connectIfNeeded()
+        do {
+            let created = try await api.createSession()
+            upsert(created)
+            return created
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            throw failure
+        }
+    }
+
+    /// `session/rename`.
+    public func renameSession(_ sessionId: String, to title: String) async throws {
+        do {
+            let applied = try await api.renameSession(sessionId, to: title)
+            if let index = sessions.firstIndex(where: { $0.id == sessionId }) {
+                sessions[index].title = applied
+            }
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            throw failure
+        }
+    }
+
+    /// Archives the session on the Host (rc.2 has no delete endpoint).
+    public func archiveSession(_ sessionId: String) async throws {
+        do {
+            _ = try await api.archiveSession(sessionId)
+            markArchived(sessionId)
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            throw failure
+        }
+    }
+
+    /// The UI's "delete": archive on the Host, then drop the row locally.
+    ///
+    /// A Host without `workspace/archiveSession` still loses the row here, so
+    /// the swipe action never leaves a row that cannot be removed.
+    public func deleteSession(_ sessionId: String) async throws {
+        do {
+            _ = try await api.archiveSession(sessionId)
+        } catch {
+            let failure = DshError.normalize(error)
+            if !failure.isEndpointAbsent(SessionApi.sessionArchive) {
+                lastError = failure
+                throw failure
+            }
+        }
+        sessions.removeAll { $0.id == sessionId }
+    }
+
+    private func markArchived(_ sessionId: String) {
+        if let index = sessions.firstIndex(where: { $0.id == sessionId }) {
+            sessions[index].archived = true
+        }
+    }
+
+    // MARK: Answers
+
+    /// Settles a pending approval/question waterfall on the current generation.
+    public func answer(eventId: String, result: EventOutcome) async throws {
+        do {
+            try await eventsStream.answer(eventId: eventId, outcome: result)
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            throw failure
+        }
+    }
+}

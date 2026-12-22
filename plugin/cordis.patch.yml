@@ -8,6 +8,13 @@
         stateDir: !!js `dshHomePath('ios-access')`
         listenHost: 127.0.0.1
         listenPort: 3445
+        # Discovery (CONTRACT.md §8). The reachability profile itself is chosen
+        # in Settings → iOS access and persisted to <stateDir>/settings.json; a
+        # hand-written mode/bindAddress/publicOrigin row is honoured too and
+        # takes precedence over listenHost/lanMode.
+        mdns:
+          enabled: false
+          label: null
         lanMode: false
         trustedAuthorities: []
         tls:

@@ -54,6 +54,30 @@ window.__ModuleLoader__.load({
       revoked: 'revoked',
       failed: 'The request failed: {message}',
       refresh: 'Refresh',
+      network: 'Network',
+      networkHint: 'Choose how the phone reaches this host. Saving rebinds the listener, updates the trusted hosts and restarts discovery.',
+      currentProfile: 'Current',
+      mode: 'Mode',
+      modeLan: 'LAN with TLS',
+      modeOverlay: 'Overlay (Tailscale / ZeroTier)',
+      modeReverseProxy: 'Reverse proxy (public HTTPS)',
+      bindAddress: 'Address',
+      bindAddressLoopback: 'This host only (127.0.0.1)',
+      noCandidates: 'No external address was found. A reverse proxy on this host is the only way a phone can reach it.',
+      publicOrigin: 'Public origin',
+      publicOriginPlaceholder: 'https://dsh.example.com',
+      mdns: 'Discovery (mDNS)',
+      mdnsRunning: 'advertising as {hostname}',
+      mdnsOff: 'off',
+      mdnsUnavailable: 'unavailable: {reason}',
+      mdnsConfigHint: 'Set mdns.enabled in the plugin configuration to advertise this host on the local network.',
+      reverseProxyWarning: 'The proxy must serve https and forward /api/remote.mux WebSocket upgrades to this loopback listener.',
+      trustedHosts: 'Trusted hosts',
+      trustedHostsRestart: 'Restart DSH to apply: {list}',
+      profileOrigin: 'Pairing origin',
+      saveNetwork: 'Save network',
+      saving: 'Saving…',
+      saved: 'Saved',
     }
 
     const zh = {
@@ -93,6 +117,30 @@ window.__ModuleLoader__.load({
       revoked: '已吊销',
       failed: '请求失败：{message}',
       refresh: '刷新',
+      network: '网络',
+      networkHint: '选择手机如何连到本机。保存后会重新绑定监听、更新受信主机并重启发现。',
+      currentProfile: '当前',
+      mode: '模式',
+      modeLan: '局域网（带 TLS）',
+      modeOverlay: 'Overlay（Tailscale / ZeroTier）',
+      modeReverseProxy: '反向代理（公网 HTTPS）',
+      bindAddress: '地址',
+      bindAddressLoopback: '仅本机（127.0.0.1）',
+      noCandidates: '没有找到外部地址。手机只能通过本机上的反向代理连入。',
+      publicOrigin: '公网 origin',
+      publicOriginPlaceholder: 'https://dsh.example.com',
+      mdns: '发现（mDNS）',
+      mdnsRunning: '已广播为 {hostname}',
+      mdnsOff: '关闭',
+      mdnsUnavailable: '不可用：{reason}',
+      mdnsConfigHint: '在插件配置中设置 mdns.enabled 可在局域网广播本机。',
+      reverseProxyWarning: '代理必须提供 https，并把 /api/remote.mux 的 WebSocket 升级转发到本机回环监听。',
+      trustedHosts: '受信主机',
+      trustedHostsRestart: '需要重启 DSH 才能生效：{list}',
+      profileOrigin: '配对 origin',
+      saveNetwork: '保存网络',
+      saving: '正在保存…',
+      saved: '已保存',
     }
 
     /**
@@ -199,6 +247,110 @@ window.__ModuleLoader__.load({
       error: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' },
     }
 
+    /**
+     * The network card (§8): candidate addresses, reachability mode, public
+     * origin for a reverse proxy, and the mDNS/TLS consequences of the choice.
+     * @param {object} props - the current network state and the save handler.
+     * @returns {any} the rendered card.
+     */
+    function NetworkSection(props) {
+      const t = props.t
+      const network = props.network
+      const [mode, setMode] = useState(network.profile.mode)
+      const [bindAddress, setBindAddress] = useState(network.profile.bindAddress)
+      const [publicOrigin, setPublicOrigin] = useState(network.profile.publicOrigin ?? '')
+
+      useEffect(() => {
+        setMode(network.profile.mode)
+        setBindAddress(network.profile.bindAddress)
+        setPublicOrigin(network.profile.publicOrigin ?? '')
+      }, [network])
+
+      const choices = [
+        { address: '127.0.0.1', label: translate(t, 'bindAddressLoopback') },
+        ...network.candidates.map(candidate => ({ address: candidate.address, label: candidate.label })),
+      ]
+      const modes = [
+        ['lan', translate(t, 'modeLan')],
+        ['overlay', translate(t, 'modeOverlay')],
+        ['reverse-proxy', translate(t, 'modeReverseProxy')],
+      ]
+      const mdnsText = network.mdns.running
+        ? translate(t, 'mdnsRunning', { hostname: network.mdns.hostname })
+        : network.mdns.enabled
+          ? translate(t, 'mdnsUnavailable', { reason: network.mdns.reason ?? translate(t, 'mdnsOff') })
+          : translate(t, 'mdnsOff')
+
+      return h('div', { style: styles.card },
+        h('div', { style: styles.between },
+          h('div', { style: styles.title }, translate(t, 'network')),
+          h('span', { style: styles.meta },
+            `${translate(t, 'currentProfile')}: ${network.profile.mode} · ${network.profile.bindAddress} · ${network.origin}`),
+        ),
+        h('div', { style: styles.hint }, translate(t, 'networkHint')),
+        h('div', { style: styles.row },
+          h('span', { style: styles.meta }, translate(t, 'mode')),
+          ...modes.map(([value, label]) => h('label', { key: value, style: styles.row },
+            h('input', {
+              type: 'radio',
+              name: 'ios-access-mode',
+              checked: mode === value,
+              onChange: () => setMode(value),
+            }),
+            h('span', null, label),
+          )),
+        ),
+        mode === 'reverse-proxy' ? h('div', { style: styles.row },
+          h('span', { style: styles.meta }, translate(t, 'publicOrigin')),
+          h('input', {
+            style: styles.input,
+            type: 'url',
+            value: publicOrigin,
+            placeholder: translate(t, 'publicOriginPlaceholder'),
+            'aria-label': translate(t, 'publicOrigin'),
+            onChange: (event) => setPublicOrigin(event.target.value),
+          }),
+        ) : null,
+        h('div', { style: styles.row },
+          h('span', { style: styles.meta }, translate(t, 'bindAddress')),
+          ...choices.map(choice => h('label', { key: choice.address, style: styles.row },
+            h('input', {
+              type: 'radio',
+              name: 'ios-access-bind',
+              checked: bindAddress === choice.address,
+              onChange: () => setBindAddress(choice.address),
+            }),
+            h('span', null, choice.label),
+          )),
+        ),
+        network.candidates.length === 0 ? h('div', { style: styles.hint }, translate(t, 'noCandidates')) : null,
+        h('div', { style: styles.between },
+          h('span', { style: styles.meta }, `${translate(t, 'mdns')}: ${mdnsText}`),
+          h('span', { style: styles.meta }, `${translate(t, 'profileOrigin')}: ${network.origin}`),
+        ),
+        h('div', { style: styles.hint }, translate(t, 'mdnsConfigHint')),
+        h('div', { style: styles.hint },
+          `${translate(t, 'trustedHosts')}: ${network.trustedHosts.required.join(', ') || '—'}`),
+        network.trustedHosts.restartRequired
+          ? h('div', { style: styles.error }, translate(t, 'trustedHostsRestart', { list: network.trustedHosts.required.join(', ') }))
+          : null,
+        mode === 'reverse-proxy' ? h('div', { style: styles.error }, translate(t, 'reverseProxyWarning')) : null,
+        h('div', { style: styles.row },
+          h('button', {
+            type: 'button',
+            style: styles.primary,
+            disabled: props.busy,
+            onClick: () => props.onSave({
+              mode,
+              bindAddress,
+              publicOrigin: mode === 'reverse-proxy' ? publicOrigin : undefined,
+            }),
+          }, translate(t, props.busy ? 'saving' : 'saveNetwork')),
+          props.saved ? h('span', { style: styles.hint }, translate(t, 'saved')) : null,
+        ),
+      )
+    }
+
     /** The Settings page: pairing window, device list and listener readout. */
     function IosAccessSection(props) {
       const t = typeof props.t === 'function' ? props.t : undefined
@@ -210,17 +362,23 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = useState('')
       const [page, setPage] = useState(0)
       const [copied, setCopied] = useState(false)
+      const [network, setNetwork] = useState(undefined)
+      const [networkSaved, setNetworkSaved] = useState(false)
       const mounted = useRef(true)
 
       const refresh = useCallback(async () => {
         try {
-          const [healthBody, listBody] = await Promise.all([
+          const [healthBody, listBody, networkBody] = await Promise.all([
             call('/health'),
             call('/devices'),
+            // An older host may not expose the reachability API yet; the rest
+            // of the page still works, so the card is simply omitted.
+            call('/network').catch(() => undefined),
           ])
           if (!mounted.current) return
           setHealth(healthBody)
           setDevices(listBody.devices ?? [])
+          if (networkBody !== undefined) setNetwork(networkBody)
           setError(undefined)
         } catch (cause) {
           if (mounted.current) setError(cause)
@@ -293,6 +451,25 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const saveNetwork = async (selection) => {
+        setBusy(true)
+        try {
+          const body = await call('/network/select', { method: 'POST', body: JSON.stringify(selection) })
+          if (mounted.current) {
+            setNetwork(body)
+            setPairing(undefined)
+            setCopied(false)
+            setNetworkSaved(true)
+            setTimeout(() => { if (mounted.current) setNetworkSaved(false) }, 1_500)
+          }
+          setError(undefined)
+        } catch (cause) {
+          if (mounted.current) setError(cause)
+        } finally {
+          if (mounted.current) setBusy(false)
+        }
+      }
+
       const listener = health?.listen
       return h('div', { style: styles.page },
         h('div', { style: styles.header },
@@ -310,6 +487,13 @@ window.__ModuleLoader__.load({
             h('span', { style: styles.meta }, `${translate(t, 'instance')}: ${health.instanceId}`),
           ),
         ),
+        network === undefined ? null : h(NetworkSection, {
+          t,
+          network,
+          busy,
+          saved: networkSaved,
+          onSave: (selection) => { void saveNetwork(selection) },
+        }),
         error === undefined ? null : h('div', { style: styles.error }, translate(t, 'failed', { message: error.message })),
         h('div', { style: styles.card },
           h('div', { style: styles.between },

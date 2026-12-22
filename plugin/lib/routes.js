@@ -36,7 +36,11 @@ export async function handleManagement(app, req, res, peer) {
       const ttlMs = body.ttlMs
       if (ttlMs !== undefined && typeof ttlMs !== 'number') throw new AccessError(400, 'BAD_REQUEST', 'ttlMs must be a number')
       const { token, expiresAt } = app.pairing.open(ttlMs)
-      const origin = app.listen.origin
+      // §8: the QR carries the origin of the selected profile — the chosen LAN
+      // or overlay address, or the operator's public https origin for a reverse
+      // proxy. Loopback appears only for a loopback profile, which only this
+      // host can dial anyway.
+      const origin = app.network.pairOrigin()
       const pairUrl = `dshios://pair?o=${encodeBase64Url(origin)}&i=${app.config.instanceId}&k=dsh1.${app.config.instanceId}.${token}`
       sendJson(res, 200, {
         instanceId: app.config.instanceId,
@@ -46,6 +50,28 @@ export async function handleManagement(app, req, res, peer) {
         qrSvg: qrSvg(pairUrl, { ec: 'M', margin: 4, scale: 6, title: 'dsh-ios pairing' }),
         origin,
       })
+      return
+    }
+    if (method === 'GET' && path === '/network') {
+      sendJson(res, 200, app.network.state())
+      return
+    }
+    if (method === 'POST' && path === '/network/select') {
+      const body = await readJsonBody(req, app.config.maxBodyBytes)
+      try {
+        const state = await app.network.select(body)
+        sendJson(res, 200, { ok: true, ...state })
+      } catch (error) {
+        if (error instanceof AccessError) throw error
+        if (/** @type {any} */ (error).code === 'REBIND_FAILED') {
+          throw new AccessError(409, 'REBIND_FAILED', error instanceof Error ? error.message : String(error))
+        }
+        if (/** @type {any} */ (error).code === undefined || /** @type {any} */ (error).code === 'BAD_REQUEST') {
+          // Validation from `resolveProfile`: every message names its field.
+          throw new AccessError(400, 'BAD_REQUEST', error instanceof Error ? error.message : String(error))
+        }
+        throw error
+      }
       return
     }
     if (method === 'GET' && path === '/devices') {
@@ -82,9 +108,14 @@ export async function handleManagement(app, req, res, peer) {
         listen: {
           host: app.listen.host,
           port: app.listen.port,
+          mode: app.network.profile.mode,
+          bindAddress: app.network.profile.bindAddress,
+          publicOrigin: app.network.profile.publicOrigin,
           lanMode: app.config.lanMode,
-          origin: app.listen.origin,
+          origin: app.network.origin(),
+          pairOrigin: app.network.pairOrigin(),
           tls: app.config.tls.mode,
+          mdns: app.config.mdns.enabled,
           trustedAuthorities: app.config.trustedAuthorities,
         },
       })

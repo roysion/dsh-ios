@@ -153,6 +153,43 @@ def commit_all(owner: str, name: str, files: list[Path], root: Path, message: st
     return commit_sha
 
 
+def commit_subset(owner: str, name: str, files: list[Path], root: Path, message: str) -> str:
+    """Commit only the given files on top of the current default-branch tree."""
+    status, payload = call("GET", f"/repos/{owner}/{name}/git/ref/heads/main")
+    if status != 200 or not isinstance(payload, dict):
+        sys.exit(f"cannot read main: HTTP {status} {payload}")
+    parent = payload["object"]["sha"]
+    status, payload = call("GET", f"/repos/{owner}/{name}/git/commits/{parent}")
+    if status != 200 or not isinstance(payload, dict):
+        sys.exit(f"cannot read commit {parent}: HTTP {status} {payload}")
+    base_tree = payload["tree"]["sha"]
+
+    tree: list[dict] = []
+    for path in files:
+        relative = path.relative_to(root).as_posix()
+        content = base64.b64encode(path.read_bytes()).decode()
+        status, payload = call("POST", f"/repos/{owner}/{name}/git/blobs",
+                               {"content": content, "encoding": "base64"})
+        if status not in (200, 201) or not isinstance(payload, dict):
+            sys.exit(f"blob upload failed for {relative}: HTTP {status} {payload}")
+        tree.append({"path": relative, "mode": "100644", "type": "blob", "sha": payload["sha"]})
+        print(f"  blob  {relative}")
+
+    status, payload = call("POST", f"/repos/{owner}/{name}/git/trees",
+                           {"base_tree": base_tree, "tree": tree})
+    if status not in (200, 201) or not isinstance(payload, dict):
+        sys.exit(f"tree creation failed: HTTP {status} {payload}")
+    status, payload = call("POST", f"/repos/{owner}/{name}/git/commits",
+                           {"message": message, "tree": payload["sha"], "parents": [parent]})
+    if status not in (200, 201) or not isinstance(payload, dict):
+        sys.exit(f"commit creation failed: HTTP {status} {payload}")
+    sha = payload["sha"]
+    status, payload = call("PATCH", f"/repos/{owner}/{name}/git/refs/heads/main", {"sha": sha})
+    if status != 200:
+        sys.exit(f"ref update failed: HTTP {status} {payload}")
+    return sha
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
@@ -161,6 +198,7 @@ def main() -> None:
     parser.add_argument("--description", default="iOS-only companion for DeepSeek Harness: access-layer plugin plus a native SwiftUI client")
     parser.add_argument("--message", default="feat: initial dsh-ios tree (plugin, SwiftUI client, CI)")
     parser.add_argument("--dispatch", action="store_true", help="dispatch the ios-ipa workflow after committing")
+    parser.add_argument("--files", default="", help="comma separated repo-relative paths to commit on top of main (default: whole tree)")
     parser.add_argument("--dry-run", action="store_true", help="list files and exit without any network call")
     args = parser.parse_args()
 
@@ -179,9 +217,16 @@ def main() -> None:
         args.owner = payload["login"]
         print(f"owner: {args.owner}")
 
+    subset = [root / item.strip() for item in args.files.split(",") if item.strip()]
+    missing = [str(path) for path in subset if not path.is_file()]
+    if missing:
+        sys.exit(f"--files entries must exist: {missing}")
     full_name, branch = ensure_repo(args.owner, args.repo, args.description)
     print(f"repository: https://github.com/{full_name} (branch {branch})")
-    commit = commit_all(args.owner, args.repo, files, root, args.message)
+    if subset:
+        commit = commit_subset(args.owner, args.repo, subset, root, args.message)
+    else:
+        commit = commit_all(args.owner, args.repo, files, root, args.message)
     print(f"commit: https://github.com/{full_name}/commit/{commit}")
 
     if args.dispatch:
