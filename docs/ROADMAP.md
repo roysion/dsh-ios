@@ -231,7 +231,7 @@ Older tags are recorded in Phase 4; these are the last two.
 |---|---|---|---|---|
 | `v0.1.3` | 12 | 1,478,598 B | `0c010fa7…01ef` | `releases/latest` resolves it and the asset digest matches `SHA256SUMS` |
 | `v0.1.4` | 14 | 1,561,267 B | `68fea64e…cbfd` | 76 simulator tests green on `1c1fa65` (run `51079075704`, second attempt); the packaged `Info.plist` was re-read from the *downloaded* IPA — 0.1.4, `NSAllowsLocalNetworking`, `_dships._tcp`, min iOS 16.0 — and a local `sha256sum` of that download equals the published `SHA256SUMS` and GitHub's own asset digest |
-| `v0.1.5` | 15 | 1,979,430 B | `c0ae7ba2…546e` | built + packaged on `db4c318` by the tag run `51111365734`; the downloaded IPA re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, and its `Info.plist` re-read: 0.1.5, display name **DSH-IOS**, `NSAllowsLocalNetworking`, plus `AppIcon60x60@2x.png` and a populated `CFBundleIcons` — i.e. the generated icon really shipped |
+| `v0.1.5` | 15 | 1,979,430 B | `c0ae7ba2…546e` | **76 simulator tests, 0 failures** on `db4c318` (run `51108226181`, attempt 8 — see below); the IPA was built and packaged by tag run `51111365734`, re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, and its `Info.plist` re-read: 0.1.5, display name **DSH-IOS**, `NSAllowsLocalNetworking`, plus `AppIcon60x60@2x.png` and a populated `CFBundleIcons` — i.e. the generated icon really shipped |
 
 `v0.1.4` took a detour worth recording, because it changes what a red build
 means. Its tag-triggered run never reached a runner: `The job was not acquired
@@ -245,14 +245,13 @@ their `Info.plist` re-read on this host, and the draft was then promoted to
 `v0.1.4` (`PATCH /releases/{id}`, `draft: false`, release notes attached). The
 published tag therefore points at the commit whose artifacts were verified.
 
-On the same night the *simulator* suite could not get a runner at all (five
-attempts, each cancelled after ~15 min with `The job was not acquired by Runner
-of type hosted`), while the IPA build — which compiles the whole app target —
-was picked up within a minute. That is why `v0.1.5` rests on a green **build**
-plus `swiftc -parse` over all 37 sources and the off-device Core type-check, and
-not on a green simulator run: the unit tests cover `Core/`, and this round's
-SwiftUI changes are only compiled, never executed. The run is retried in the
-background rather than being called green.
+`v0.1.5` needed **eight** attempts for its simulator run. Seven were cancelled
+after ~15 minutes in the queue with `The job was not acquired by Runner of type
+hosted`, while the IPA build of the same commit — same runner pool — was picked
+up within a minute. The eighth attempt actually ran: **76 tests, 0 failures** on
+`db4c318`, with no `error:` lines in the log. The lesson is worth keeping: a red
+macOS job can mean *nothing was executed at all*, and only the job's annotations
+(`not acquired by Runner` vs. a real step failure) tell the two apart.
 
 ## Phase 8 — Field report 3: the composer, the icon, another DSH
 
