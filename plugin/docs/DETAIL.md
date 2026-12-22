@@ -48,8 +48,9 @@ of every other value.
 
 ## Configuration
 
-Every value below is a field of the row's `config`; the defaults are exactly the
-ones the patch writes.
+Every value below is a field of the row's `config`. The defaults are the ones
+the patch writes, except `mode`/`bindAddress`/`publicOrigin`, which are omitted
+from the patch on purpose (see the paragraph after the table).
 
 | Field | Default | Meaning |
 |---|---|---|

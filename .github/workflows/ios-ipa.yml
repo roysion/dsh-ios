@@ -166,7 +166,7 @@ jobs:
       - name: Compute release decision
         id: rel
         env:
-          IS_TAG: ${{ github.ref_type == 'tag' }}
+          IS_TAG: ${{ github.ref_type }}
           WANT_RELEASE: ${{ inputs.release }}
         run: |
           if [ "$IS_TAG" = "tag" ] || [ "$WANT_RELEASE" = "true" ]; then

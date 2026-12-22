@@ -295,7 +295,18 @@ window.__ModuleLoader__.load({
               type: 'radio',
               name: 'ios-access-mode',
               checked: mode === value,
-              onChange: () => setMode(value),
+              onChange: () => {
+                setMode(value)
+                // Keep the two controls consistent: a reverse proxy always
+                // listens on loopback, and an overlay starts from an address
+                // that can actually be dialled.
+                if (value === 'reverse-proxy') {
+                  setBindAddress('127.0.0.1')
+                } else if (value === 'overlay' && bindAddress === '127.0.0.1') {
+                  const dialable = network.candidates.find(candidate => candidate.address !== '127.0.0.1')
+                  if (dialable !== undefined) setBindAddress(dialable.address)
+                }
+              },
             }),
             h('span', null, label),
           )),

@@ -17,10 +17,10 @@ import Foundation
 ///   retried by ``EventsStream`` at most twice.
 ///
 /// The class is `@MainActor` because the UI observes ``sessions``/``state``;
-/// the transport members the frozen `RpcTransport` protocol needs are
-/// `nonisolated` delegations to the `Sendable` socket objects.
+/// the frozen `RpcTransport` surface is available through ``transport``, a
+/// `Sendable` adapter over the same socket and `$events` objects.
 @MainActor
-public final class HostSession: ObservableObject, Identifiable, RpcTransport {
+public final class HostSession: ObservableObject, Identifiable {
     // MARK: Identity
 
     public let id: String
@@ -38,6 +38,9 @@ public final class HostSession: ObservableObject, Identifiable, RpcTransport {
     public let mux: MuxSocket
     public let eventsStream: EventsStream
     public let api: SessionApi
+
+    /// The frozen `RpcTransport` view of this connection (Sendable adapter).
+    public var transport: HostTransport { transportAdapter }
 
     // MARK: Observable state
 
@@ -59,6 +62,7 @@ public final class HostSession: ObservableObject, Identifiable, RpcTransport {
     private var supervisor: Task<Void, Never>?
     private var lossWaiters: [CheckedContinuation<Void, Never>] = []
     private var eventObservation: Task<Void, Never>?
+    private let transportAdapter: HostTransport
 
     /// Whether this host holds a device token that can open a connection.
     public var hasCredential: Bool {
@@ -101,6 +105,7 @@ public final class HostSession: ObservableObject, Identifiable, RpcTransport {
         self.carrier = httpCarrier
         self.eventsStream = events
         self.api = SessionApi(transport: httpCarrier, uploader: httpCarrier)
+        self.transportAdapter = HostTransport(carrier: httpCarrier, mux: muxSocket, eventsStream: events)
         self.state = credential == nil ? .unauthorized : .idle
         self.sessions = []
         self.lastError = nil
@@ -111,38 +116,35 @@ public final class HostSession: ObservableObject, Identifiable, RpcTransport {
         startObservingEvents()
     }
 
-    // MARK: RpcTransport
+    // MARK: Transport surface
 
     /// One unary call. Never replayed across sockets: it throws while the
     /// connection is not ready.
-    public nonisolated func call<T: Decodable>(_ method: String, _ args: [String: JSONValue]) async throws -> T {
+    public func call<T: Decodable>(_ method: String, _ args: [String: JSONValue]) async throws -> T {
         let value = try await carrier.callJSON(method, args, timeout: nil)
         return try value.decode(as: T.self)
     }
 
     /// Opens a logical stream on the current socket. Consumers reopen it after
     /// every `ready` (a stream never survives a generation).
-    public nonisolated func openStream(method: String, args: [String: JSONValue]) -> AsyncThrowingStream<JSONValue, Error> {
+    public func openStream(method: String, args: [String: JSONValue]) -> AsyncThrowingStream<JSONValue, Error> {
         mux.openStream(method: method, args: args)
     }
 
     /// The broadcast of every `$events` item; each access is a subscription.
-    public nonisolated var events: AsyncStream<HostEvent> { eventsStream.events }
+    public var events: AsyncStream<HostEvent> { eventsStream.events }
 
     /// Releases the socket and finishes the event bus (permanent; use
     /// ``connect()`` again only for a store that keeps the host).
-    public nonisolated func disconnect() {
+    public func disconnect() {
         mux.disconnect()
         eventsStream.close()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.supervisor?.cancel()
-            self.supervisor = nil
-            self.eventObservation?.cancel()
-            self.eventObservation = nil
-            self.resumeLossWaiters()
-            self.state = .idle
-        }
+        supervisor?.cancel()
+        supervisor = nil
+        eventObservation?.cancel()
+        eventObservation = nil
+        resumeLossWaiters()
+        state = .idle
     }
 
     // MARK: Connecting
@@ -484,5 +486,49 @@ public final class HostSession: ObservableObject, Identifiable, RpcTransport {
             lastError = failure
             throw failure
         }
+    }
+}
+
+// MARK: - RpcTransport adapter
+
+/// The `Sendable` view of one Host connection's socket (CONTRACT §6
+/// `RpcTransport`).
+///
+/// ``HostSession`` owns generations and reconnects on the main actor; this
+/// adapter hands the same socket and `$events` objects to callers that only
+/// need the frozen protocol. `connect()` is deliberately refused here: opening
+/// a generation stays with ``HostSession/connect()``.
+public final class HostTransport: RpcTransport, @unchecked Sendable {
+    public let carrier: HttpCarrier
+    public let mux: MuxSocket
+    public let eventsStream: EventsStream
+
+    public init(carrier: HttpCarrier, mux: MuxSocket, eventsStream: EventsStream) {
+        self.carrier = carrier
+        self.mux = mux
+        self.eventsStream = eventsStream
+    }
+
+    public func call<T: Decodable>(_ method: String, _ args: [String: JSONValue]) async throws -> T {
+        let value = try await carrier.callJSON(method, args, timeout: nil)
+        return try value.decode(as: T.self)
+    }
+
+    public func openStream(method: String, args: [String: JSONValue]) -> AsyncThrowingStream<JSONValue, Error> {
+        mux.openStream(method: method, args: args)
+    }
+
+    /// Refused: generations are opened by ``HostSession/connect()``.
+    public func connect() async throws {
+        throw DshError(
+            code: DshError.Code.notConnected,
+            message: "connect() is owned by HostSession")
+    }
+
+    public var events: AsyncStream<HostEvent> { eventsStream.events }
+
+    public func disconnect() {
+        mux.disconnect()
+        eventsStream.close()
     }
 }
