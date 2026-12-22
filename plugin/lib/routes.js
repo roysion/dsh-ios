@@ -35,20 +35,39 @@ export async function handleManagement(app, req, res, peer) {
       const body = await readJsonBody(req, app.config.maxBodyBytes)
       const ttlMs = body.ttlMs
       if (ttlMs !== undefined && typeof ttlMs !== 'number') throw new AccessError(400, 'BAD_REQUEST', 'ttlMs must be a number')
+      if (body.address !== undefined && (typeof body.address !== 'string' || body.address === '')) {
+        throw new AccessError(400, 'BAD_REQUEST', 'address must be a non-empty address literal')
+      }
       const { token, expiresAt } = app.pairing.open(ttlMs)
-      // §8: the QR carries the origin of the selected profile — the chosen LAN
+      // §8: the QR carries the origin of one selected listener — the chosen LAN
       // or overlay address, or the operator's public https origin for a reverse
-      // proxy. Loopback appears only for a loopback profile, which only this
-      // host can dial anyway.
-      const origin = app.network.pairOrigin()
+      // proxy. Several addresses may be bound at once, so the caller may name
+      // which one the phone will dial; the default is the primary.
+      const bound = typeof app.network.listeners === 'function' ? app.network.listeners() : []
+      const primary = bound.find((entry) => !entry.loopback) ?? bound[0]
+      const address = typeof body.address === 'string' && body.address !== ''
+        ? body.address
+        : primary?.bindAddress
+      const origin = typeof app.network.originFor === 'function'
+        ? app.network.originFor(address)
+        : app.network.pairOrigin()
       const pairUrl = `dshios://pair?o=${encodeBase64Url(origin)}&i=${app.config.instanceId}&k=dsh1.${app.config.instanceId}.${token}`
       sendJson(res, 200, {
         instanceId: app.config.instanceId,
         token,
         expiresAt,
         pairUrl,
-        qrSvg: qrSvg(pairUrl, { ec: 'M', margin: 4, scale: 6, title: 'dsh-ios pairing' }),
+        qrSvg: qrSvg(pairUrl, { ec: 'M', margin: 4, title: 'dsh-ios pairing' }),
         origin,
+        address,
+        // Every origin the phone could dial, so the page can offer a choice
+        // instead of guessing which network the phone is on.
+        origins: bound.map((entry) => ({
+          address: entry.bindAddress,
+          origin: typeof app.network.originFor === 'function'
+            ? app.network.originFor(entry.bindAddress)
+            : origin,
+        })),
       })
       return
     }

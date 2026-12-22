@@ -84,11 +84,15 @@ test('finder, timing and dark-module patterns are in place', () => {
   assert.equal(dark(8, size - 8), true, 'the always-dark module')
 })
 
-test('the SVG carries a four-module quiet zone and one path', () => {
+test('the SVG is fluid by default and carries a four-module quiet zone and one path', () => {
   const { size } = encodeQr(VECTOR_TEXT, { ec: 'M' })
-  const svg = qrSvg(VECTOR_TEXT, { ec: 'M', margin: 4, scale: 6 })
+  const svg = qrSvg(VECTOR_TEXT, { ec: 'M', margin: 4 })
   assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 37 37"/u)
-  assert.match(svg, /width="222" height="222"/u)
+  // Fluid: the embedding box owns the size, so a 180 px card cannot be
+  // overflowed by a fixed 222 px code.
+  assert.match(svg, /preserveAspectRatio="xMidYMid meet"/u)
+  assert.match(svg, /width="100%" height="100%"/u)
+  assert.equal(svg.includes('style="display:block;width:100%;height:100%"'), true)
   assert.equal(svg.includes(`viewBox="0 0 ${String(size + 8)} ${String(size + 8)}"`), true)
   assert.equal((svg.match(/<path /gu) ?? []).length, 1)
   assert.equal(svg.includes('<rect width="37" height="37"'), true)
@@ -97,6 +101,12 @@ test('the SVG carries a four-module quiet zone and one path', () => {
   for (const [x, y] of coordinates) {
     assert.ok(x >= 4 && y >= 4 && x < size + 4 && y < size + 4)
   }
+})
+
+test('a fixed pixel size is still available when a square is wanted', () => {
+  const svg = qrSvg(VECTOR_TEXT, { ec: 'M', size: 240 })
+  assert.match(svg, /width="240" height="240"/u)
+  assert.equal(svg.includes('width="100%"'), false)
 })
 
 test('the SVG escapes an injected title', () => {

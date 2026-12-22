@@ -75,14 +75,23 @@ test('the wildcard address is always rejected', () => {
   assert.throws(() => resolveConfig({ ...base(), listenHost: '::' }), /one interface/u)
 })
 
-test('plaintext TLS is loopback-only and lanMode requires TLS', () => {
+test('plaintext is allowed on a private listenHost and still refused on a public one', () => {
   assert.equal(resolveConfig(base()).tls.mode, 'disabled')
+  // A home NAS has no certificate; a private address may listen in plaintext,
+  // which is what the iOS client's NSAllowsLocalNetworking covers.
+  const privatePlaintext = resolveConfig({
+    ...base(), listenHost: '192.168.1.9', lanMode: true,
+    trustedAuthorities: ['192.168.1.9:3445'], tls: { mode: 'disabled' },
+  })
+  assert.equal(privatePlaintext.tls.mode, 'disabled')
+  assert.equal(privatePlaintext.profile.origin, 'http://192.168.1.9:3445')
+  // A public address still needs TLS.
   assert.throws(
     () => resolveConfig({
-      ...base(), listenHost: '192.168.1.9', lanMode: true,
-      trustedAuthorities: ['192.168.1.9:3445'], tls: { mode: 'disabled' },
+      ...base(), listenHost: '8.8.8.8', lanMode: true,
+      trustedAuthorities: ['8.8.8.8:3445'], tls: { mode: 'disabled' },
     }),
-    /tls\.mode "disabled"|requires tls/u,
+    /loopback or private LAN listenHost/u,
   )
   assert.throws(
     () => resolveConfig({ ...base(), tls: { mode: 'provided' } }),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
-  PROFILE_DEFAULTS, PROFILE_MODES, PROFILE_TLS_MODES, authoritiesFor, originWithPort,
+  PROFILE_DEFAULTS, PROFILE_MODES, PROFILE_TLS_MODES, authoritiesFor, isPrivateLanAddress, originWithPort,
   parsePublicOrigin, resolveProfile, sameListener,
 } from '../lib/proxyprofile.js'
 
@@ -36,9 +36,20 @@ test('a bind address must be one concrete literal, never a wildcard', () => {
   assert.equal(resolveProfile({ bindAddress: 'fd00::1', mode: 'overlay', tls: { mode: 'provided', certFile: '/c', keyFile: '/k' } }).origin, 'https://[fd00::1]:3445')
 })
 
-test('LAN mode needs TLS on any non-loopback address', () => {
+test('LAN mode allows plaintext on a private address and needs TLS on a public one', () => {
+  // Private (RFC 1918) addresses may run without a certificate: this is the
+  // home-NAS case, and the iOS client allows it through NSAllowsLocalNetworking.
+  const plaintext = resolveProfile({ mode: 'lan', bindAddress: '192.168.1.9' })
+  assert.equal(plaintext.tls.mode, 'disabled')
+  assert.equal(plaintext.origin, 'http://192.168.1.9:3445')
+  assert.equal(isPrivateLanAddress('192.168.1.9'), true)
+  assert.equal(isPrivateLanAddress('10.1.2.3'), true)
+  assert.equal(isPrivateLanAddress('100.64.0.7'), true)
+  assert.equal(isPrivateLanAddress('fd00::1'), true)
+  assert.equal(isPrivateLanAddress('8.8.8.8'), false)
+  assert.equal(isPrivateLanAddress('2001:4860:4860::8888'), false)
   assert.throws(
-    () => resolveProfile({ mode: 'lan', bindAddress: '192.168.1.9' }),
+    () => resolveProfile({ mode: 'lan', bindAddress: '8.8.8.8' }),
     /device token must not cross the network in clear text/u,
   )
   const secured = resolveProfile({ mode: 'lan', bindAddress: '192.168.1.9', tls: TLS })

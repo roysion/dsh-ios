@@ -12,7 +12,7 @@ import { isIP } from 'node:net'
 import { join, resolve } from 'node:path'
 
 import { sanitizeHostLabel } from './netinfo.js'
-import { PROFILE_MODES, resolveProfile } from './proxyprofile.js'
+import { isPrivateLanAddress, MAX_LISTENERS, PROFILE_MODES, resolveProfile } from './proxyprofile.js'
 import { isLoopbackAddress, isWildcardHost } from './util.js'
 
 /** Loader-facing defaults; identical to `cordis.patch.yml`. */
@@ -104,8 +104,8 @@ function resolveTlsMaterial(value) {
  */
 function resolveTls(value, listenHost) {
   const tls = resolveTlsMaterial(value)
-  if (tls.mode === 'disabled' && !isLoopbackAddress(listenHost)) {
-    throw new Error('tls.mode "disabled" is allowed only on a loopback listenHost')
+  if (tls.mode === 'disabled' && !isLoopbackAddress(listenHost) && !isPrivateLanAddress(listenHost)) {
+    throw new Error('tls.mode "disabled" is allowed only on a loopback or private LAN listenHost')
   }
   return tls
 }
@@ -170,7 +170,10 @@ export function resolveConfig(raw) {
   // finds this host". When any of them is present it owns the bind address and
   // the TLS decision; otherwise the legacy listenHost/lanMode pair is used and a
   // profile is derived from it, so existing configurations keep their meaning.
-  const profileConfigured = config.mode !== undefined || config.bindAddress !== undefined || config.publicOrigin !== undefined
+  const profileConfigured = config.mode !== undefined || config.bindAddress !== undefined
+    || config.bindAddresses !== undefined || config.publicOrigin !== undefined
+  /** @type {Readonly<object>[]} */
+  let profiles
   /** @type {Readonly<object>} */
   let profile
   /** @type {Readonly<{mode: string, certFile?: string, keyFile?: string}>} */
@@ -182,20 +185,31 @@ export function resolveConfig(raw) {
     if (!PROFILE_MODES.includes(mode)) {
       throw new Error(`mode must be one of ${PROFILE_MODES.map((entry) => `"${entry}"`).join(', ')}`)
     }
-    const bindAddress = config.bindAddress ?? (mode === 'reverse-proxy' ? '127.0.0.1' : DEFAULTS.listenHost)
+    const requested = Array.isArray(config.bindAddresses) && config.bindAddresses.length > 0
+      ? config.bindAddresses
+      : [config.bindAddress ?? (mode === 'reverse-proxy' ? '127.0.0.1' : DEFAULTS.listenHost)]
+    if (requested.length > MAX_LISTENERS) {
+      throw new Error(`at most ${String(MAX_LISTENERS)} addresses can be listened on at once`)
+    }
     tls = resolveTlsMaterial(config.tls)
-    profile = resolveProfile({
+    profiles = requested.map((bindAddress, index) => resolveProfile({
       mode,
       bindAddress,
       listenPort,
       publicOrigin: config.publicOrigin ?? null,
       tls,
       // `trustedAuthorities[0]` stays a pairing-origin override in both
-      // spellings, so resolving an already-resolved config is idempotent.
-      trustedAuthority: trustedAuthorities[0],
-    })
+      // spellings, so resolving an already-resolved config is idempotent. It
+      // belongs to the primary listener, not to every address.
+      trustedAuthority: index === 0 ? trustedAuthorities[0] : undefined,
+    }))
+    profile = profiles.find((entry) => !entry.loopback) ?? profiles[0]
     resolvedListenHost = profile.bindAddress
   } else {
+    // Exposing the listener on any non-loopback address is always explicit. A
+    // private address may then run in plaintext (see `resolveTls`); a public one
+    // still needs TLS, because the device token must not cross the internet in
+    // clear text.
     if (lanMode && !isLoopbackAddress(listenHost) && trustedAuthorities.length === 0) {
       throw new Error('lanMode on a non-loopback listenHost requires the listener authority in trustedAuthorities')
     }
@@ -203,9 +217,6 @@ export function resolveConfig(raw) {
       throw new Error('a non-loopback listenHost requires lanMode: true')
     }
     tls = resolveTls(config.tls, listenHost)
-    if (lanMode && tls.mode === 'disabled') {
-      throw new Error('lanMode requires tls.mode "provided": the device token must not cross the LAN in clear text')
-    }
     resolvedListenHost = listenHost
     profile = resolveProfile({
       mode: 'lan',
@@ -215,6 +226,7 @@ export function resolveConfig(raw) {
       tls,
       trustedAuthority: trustedAuthorities[0],
     })
+    profiles = [profile]
   }
   const mdns = resolveMdns(config.mdns)
 
@@ -241,6 +253,7 @@ export function resolveConfig(raw) {
     publicOrigin: profile.publicOrigin,
     mdns,
     profile,
+    profiles,
     trustedAuthorities,
     tls,
     pairingTtlMs: integer(config.pairingTtlMs, 'pairingTtlMs', DEFAULTS.pairingTtlMs, PAIRING_TTL_MIN_MS, PAIRING_TTL_MAX_MS),

@@ -130,6 +130,38 @@ export function inIpv6Cidr(address, network, prefix) {
   return true
 }
 
+/** Private IPv4 blocks a plaintext listener is allowed on. */
+const PRIVATE_V4 = Object.freeze([
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '169.254.0.0/16',
+  '100.64.0.0/10',
+])
+
+/**
+ * Whether an address stays inside a private network: loopback, RFC 1918,
+ * link-local, CGNAT, or IPv6 ULA/link-local. A plaintext listener is allowed
+ * only here, so a public address keeps the TLS requirement.
+ * @param {string} address - IPv4 or IPv6 literal.
+ * @returns {boolean} true when the address is private enough for a plaintext listener.
+ */
+export function isPrivateLanAddress(address) {
+  if (typeof address !== 'string') return false
+  if (address.startsWith('127.') || address === '::1') return true
+  const family = isIP(address)
+  if (family === 4) {
+    return PRIVATE_V4.some((block) => {
+      const [network, prefix] = block.split('/')
+      return inIpv4Cidr(address, network, Number(prefix))
+    })
+  }
+  if (family === 6) {
+    return inIpv6Cidr(address, 'fc00::', 7) || inIpv6Cidr(address, 'fe80::', 10)
+  }
+  return false
+}
+
 /**
  * Classify one address by its value alone, ignoring the interface name.
  * @param {string} address - IPv4 or IPv6 text.
@@ -232,7 +264,7 @@ export function candidateLabel(kind, address, interfaceName) {
  *   ordered by kind preference and then by address, without duplicates.
  */
 export function enumerateCandidates({ interfaces } = {}) {
-  /** @type {{address: string, family: 4|6, interface: string, kind: string, label: string}[]} */
+  /** @type {{address: string, family: 4|6, interface: string, kind: string, label: string, private: boolean}[]} */
   const candidates = []
   const seen = new Set()
   let table = interfaces
@@ -258,7 +290,14 @@ export function enumerateCandidates({ interfaces } = {}) {
       if (seen.has(key)) continue
       seen.add(key)
       const kind = classifyInterface(interfaceName, address)
-      candidates.push({ address, family, interface: interfaceName, kind, label: candidateLabel(kind, address, interfaceName) })
+      candidates.push({
+        address,
+        family,
+        interface: interfaceName,
+        kind,
+        label: candidateLabel(kind, address, interfaceName),
+        private: isPrivateLanAddress(address),
+      })
     }
   }
   return candidates.sort(compareCandidates)

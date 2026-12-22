@@ -141,19 +141,19 @@ function closeListener(app, server) {
  * @returns {object} the manager `apply` activates and the network controller rebinds through.
  */
 export function createListenerManager(app, config, logger) {
-  /** @type {import('node:http').Server|undefined} */
-  let current
+  /** @type {{profile: any, host: string, port: number, server: import('node:http').Server}[]} */
+  let current = []
 
   /**
-   * @param {string} host - address literal to bind.
-   * @param {number} port - port to bind.
-   * @returns {Promise<{host: string, port: number}>} the bound endpoint.
+   * Bind one profile on the configured port.
+   * @param {any} profile - resolved listen profile.
+   * @returns {Promise<{profile: any, host: string, port: number, server: import('node:http').Server}>} the bound listener.
    */
-  const start = async (host, port) => {
+  const startOne = async (profile, port) => {
     const server = createListener(app)
-    let bound
     try {
-      bound = await bind(server, host, port)
+      const bound = await bind(server, profile.bindAddress, port)
+      return { profile, host: bound.host, port: bound.port, server }
     } catch (error) {
       try {
         server.close()
@@ -162,40 +162,74 @@ export function createListenerManager(app, config, logger) {
       }
       throw error
     }
-    app.server = server
-    current = server
-    app.listen.host = bound.host
-    app.listen.port = bound.port
-    logger.info?.(`ios-access: listening on ${app.network.origin()}`)
-    return bound
+  }
+
+  /**
+   * Bind every selected address. One address failing does not take the others
+   * down: it is reported so the settings page can name it.
+   * @param {any[]} profiles - resolved profiles to bind.
+   * @returns {Promise<{bound: any[], failures: {address: string, message: string}[], host: string, port: number}>} the outcome.
+   */
+  const start = async (profiles) => {
+    /** @type {any[]} */
+    const bound = []
+    /** @type {{address: string, message: string}[]} */
+    const failures = []
+    // A port-0 row asks the OS for a port: the first listener learns it and the
+    // rest reuse it, so one selection stays one port however it is bound.
+    let port = config.listenPort
+    for (const profile of profiles) {
+      try {
+        const listener = await startOne(profile, port)
+        bound.push(listener)
+        if (port === 0) port = listener.port
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        failures.push({ address: profile.bindAddress, message })
+        logger.warn?.(`ios-access: cannot listen on ${profile.bindAddress}: ${message}`)
+      }
+    }
+    if (bound.length === 0) {
+      throw Object.assign(
+        new Error(failures[0]?.message ?? 'no address could be bound'),
+        { code: 'REBIND_FAILED' },
+      )
+    }
+    current = bound
+    app.servers = bound.map((entry) => entry.server)
+    app.server = bound[0].server
+    app.listen.host = bound[0].host
+    app.listen.port = bound[0].port
+    logger.info?.(`ios-access: listening on ${bound.map((entry) => `${entry.host}:${String(entry.port)}`).join(', ')}`)
+    return { bound: bound.map((entry) => entry.profile), failures, host: bound[0].host, port: bound[0].port }
   }
 
   const stop = async () => {
-    const server = current
-    current = undefined
+    const servers = current
+    current = []
+    app.servers = undefined
     app.server = undefined
-    if (server === undefined) return
-    await closeListener(app, server)
+    await Promise.all(servers.map((entry) => closeListener(app, entry.server)))
   }
 
   return {
-    current: () => current,
+    current: () => current.map((entry) => entry.server),
     start,
     stop,
     /**
-     * Move the listener to the profile's address, restoring the previous bind
-     * when the new one fails so the host never becomes unreachable.
-     * @param {{bindAddress: string}} profile - profile to bind.
-     * @returns {Promise<{host: string, port: number}>} the newly bound endpoint.
+     * Move every listener to the new selection, restoring the previous set when
+     * nothing can be bound so the host never becomes unreachable.
+     * @param {any[]} profiles - resolved profiles to bind.
+     * @returns {Promise<{bound: any[], failures: {address: string, message: string}[], host: string, port: number}>} the outcome.
      */
-    async rebind(profile) {
-      const previous = { host: app.listen.host, port: app.listen.port }
+    async rebind(profiles) {
+      const previous = current.map((entry) => entry.profile)
       await stop()
       try {
-        return await start(profile.bindAddress, config.listenPort)
+        return await start(profiles)
       } catch (error) {
         try {
-          await start(previous.host, previous.port)
+          await start(previous)
         } catch (restoreError) {
           logger.warn?.('ios-access: cannot restore the previous listener', restoreError)
         }
@@ -232,7 +266,7 @@ export async function apply(ctx, config) {
     upstreamOrigin: new URL(ctx.webServer.getOrigin()),
   })
   const listeners = createListenerManager(app, resolved, logger)
-  app.hooks.rebind = (profile) => listeners.rebind(profile)
+  app.hooks.rebind = (profiles) => listeners.rebind(profiles)
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -243,7 +277,13 @@ export async function apply(ctx, config) {
     handler: (request, response, peer) => handleManagement(app, request, response, peer),
   }), 'ios-access: management routes')
 
-  ctx.effect(() => listeners.start(resolved.profile.bindAddress, resolved.listenPort)
+  // One listener per selected address; the row (or the persisted selection that
+  // overrides it) may name several.
+  const bootProfiles = Array.isArray(resolved.profiles) && resolved.profiles.length > 0
+    ? resolved.profiles
+    : [resolved.profile]
+  app.network.begin(bootProfiles)
+  ctx.effect(() => listeners.start(bootProfiles)
     .then(() => app.network.start())
     .then(() => async () => {
       await app.network.dispose()

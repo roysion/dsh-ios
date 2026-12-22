@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import {
   ADDRESS_KINDS, classifyAddress, classifyInterface, commandInPath, compareCandidates,
   defaultCandidate, detectMdns, enumerateCandidates, inIpv4Cidr, inIpv6Cidr, ipv6Groups,
-  isUnreachableAddress, sanitizeHostLabel,
+  isPrivateLanAddress, isUnreachableAddress, sanitizeHostLabel,
 } from '../lib/netinfo.js'
 
 /** A fixed interface table, so the suite never depends on the machine it runs on. */
@@ -120,8 +120,16 @@ test('candidates carry a readable label and the interface they belong to', () =>
     interface: 'tailscale0',
     kind: 'tailscale',
     label: 'Tailscale 100.101.2.3 (tailscale0)',
+    // CGNAT is a private range, so a plaintext listener is allowed there.
+    private: true,
   })
   assert.equal(candidate('fd00::1').label, 'LAN fd00::1 (en0)')
+  assert.equal(candidate('fd00::1').private, true)
+  // A public address may not listen in plaintext.
+  assert.equal(isPrivateLanAddress('8.8.8.8'), false)
+  assert.equal(isPrivateLanAddress('2001:4860:4860::8888'), false)
+  assert.equal(isPrivateLanAddress('127.0.0.1'), true)
+  assert.equal(isPrivateLanAddress('169.254.3.4'), true)
 })
 
 test('a duplicated address is listed once', () => {

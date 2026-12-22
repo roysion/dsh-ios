@@ -8,8 +8,11 @@
  *  3. which authorities DSH's `connection.trustedHosts` fence must accept.
  *
  * The three modes are the three product answers:
- *  - `lan` — the phone is on the same network; a non-loopback address needs TLS
- *    because the device token must not cross the LAN in clear text;
+ *  - `lan` — the phone is on the same network. A non-loopback address needs TLS
+ *    because the device token must not cross the network in clear text; a
+ *    *private* address (RFC 1918 / ULA / CGNAT) may listen in plaintext, which is
+ *    what a home NAS without a certificate wants and what the iOS client allows
+ *    via `NSAllowsLocalNetworking`. A public address still requires TLS;
  *  - `overlay` — Tailscale/ZeroTier already encrypts the hop, so a plaintext
  *    listener on an overlay address is allowed (and refused on a LAN address);
  *  - `reverse-proxy` — the listener stays on loopback and the operator's Caddy/
@@ -20,13 +23,19 @@
 
 import { isIP } from 'node:net'
 
-import { classifyAddress } from './netinfo.js'
+import { classifyAddress, isPrivateLanAddress } from './netinfo.js'
 import { isLoopbackAddress, isWildcardHost } from './util.js'
 
 /** The three supported reachability modes. */
 export const PROFILE_MODES = Object.freeze(['lan', 'overlay', 'reverse-proxy'])
 /** TLS modes the profile model names; `managed` is reserved and rejected below. */
 export const PROFILE_TLS_MODES = Object.freeze(['disabled', 'provided', 'managed'])
+
+/** How many addresses one selection may listen on at once. */
+export const MAX_LISTENERS = 8
+
+/** Re-exported so a caller of this module can ask the same question. */
+export { isPrivateLanAddress }
 
 /** Safe defaults: loopback listener, no public origin. */
 export const PROFILE_DEFAULTS = Object.freeze({
@@ -167,7 +176,9 @@ export function resolveProfile(input = {}) {
     }
   }
   if (mode === 'lan' && !loopback && tls.mode === 'disabled') {
-    throw new Error('tls.mode "provided" is required when a phone reaches a LAN address; the device token must not cross the network in clear text')
+    if (!isPrivateLanAddress(bindAddress)) {
+      throw new Error('tls.mode "provided" is required for a public address; the device token must not cross the network in clear text. A plaintext listener is allowed only on a private address such as 192.168.x.x or 10.x.x.x')
+    }
   }
 
   const pairAuthority = typeof input.trustedAuthority === 'string' && input.trustedAuthority !== ''

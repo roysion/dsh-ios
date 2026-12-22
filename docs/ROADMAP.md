@@ -104,13 +104,31 @@ which looks like a harness limitation rather than a product bug — so the harne
 is used for type-checking only and `ios-tests.yml` on macOS stays the
 authoritative gate for behaviour.
 
+## Phase 6 — LAN reachability (field report)
+
+Three defects reported from the running install, and what they turned out to be:
+
+| Report | Cause | Fix |
+|---|---|---|
+| "Saving the network fails for every choice" | `lan` mode refused a plaintext listener on *any* non-loopback address, and the settings page had no way to provide TLS, so on a certificate-less NAS every address choice was rejected — loopback was the only thing that saved | plaintext is now allowed on **private** addresses (RFC 1918, CGNAT, ULA, link-local); a public address still requires TLS. The app gains `NSAllowsLocalNetworking`, which is what makes cleartext to a private address legal on iOS |
+| "Can it listen on several addresses?" | one selection bound exactly one address, so LAN and tailnet could not both work | a selection now takes `bindAddresses[]` (up to 8): one listener per address on the shared port, one origin each, and the pairing card lets you pick which origin the QR carries. A per-address bind failure is reported instead of sinking the whole selection |
+| "The QR code is covered by the address text" | `qrSvg` emitted a fixed `extent × 6` pixel width (222–246 px) inside a 180 px box, so the SVG overflowed the card and painted over the neighbouring column | the SVG is fluid (`width="100%"` + `preserveAspectRatio`) and the box is a fixed, non-shrinking, `box-sizing: border-box` square; a fixed pixel size is still available as an option |
+
+The page also stopped letting a doomed selection reach the server: it now names
+the requirement it cannot meet (public address without TLS, overlay address that
+is not Tailscale/ZeroTier, missing public origin, nothing ticked) and disables
+the button, instead of showing the same generic failure for every choice.
+
+Plugin version 0.2.0; client `v0.1.3`. `SETTINGS_VERSION` is 2 — a version-1
+`settings.json` (a single `bindAddress`) still loads as a one-listener selection.
+
 Not yet verified, and why:
 
 - **Anything on a real iPhone.** The client compiles in CI but has never been
   launched on a device; the message/approval round trip is the first thing to
   exercise after installing.
-- **The in-app update flow end to end.** It needs a second, newer release to
-  react to; the download path is unexercised until then.
+- **The in-app update flow end to end.** Three releases now exist, so a v0.1.1
+  install has something newer to find; the download path is still unexercised.
 - **`session/follow` transcript assembly.** Needs a live model turn.
 - **mDNS discovery, Windows/Docker/DSM/fnOS networking.** No such hardware here;
   see `docs/NETWORKING.md` for the assumptions.

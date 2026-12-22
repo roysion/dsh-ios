@@ -136,6 +136,26 @@ If pairing fails with `PAIRING_CLOSED`, reopen pairing in DSH; the token is
 one-time and short-lived. If the app stops launching after 7 days, re-sign and
 reinstall via your chosen route.
 
+### Which address the phone dials
+
+In **iOS access → Network** you tick every address the phone may use. Each
+ticked address becomes its own listener on the same port, so the same host can
+be reachable from the home LAN and from a tailnet at once. The pairing card then
+lets you choose which of those origins goes into the QR code — pick the network
+the phone is actually on.
+
+- **Home LAN, no certificate:** tick the `192.168.x.x` / `10.x.x.x` address and
+  leave `lan` mode. A private address listens in plaintext, which is what the
+  app's `NSAllowsLocalNetworking` allows. Nothing to install, nothing to trust.
+- **Tailscale / ZeroTier:** tick the overlay address with `overlay` mode; the
+  overlay encrypts the hop, so plaintext on that range is accepted.
+- **From outside your network:** run Caddy/nginx with a real certificate in
+  front of the loopback listener, use `reverse-proxy` mode, and enter that
+  `https://` origin. A public address never listens in plaintext.
+
+`0.0.0.0`, `::` and `*` are always refused: the listener binds one concrete
+address per selection. Up to 8 addresses can be ticked at once.
+
 ## Updating from inside the app
 
 There is no App Store channel, so the app updates itself from GitHub Releases:

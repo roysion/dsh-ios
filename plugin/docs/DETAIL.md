@@ -96,9 +96,15 @@ the machine differs. That difference is one **listen profile**:
 
 | Mode | Listener | Pairing origin | TLS |
 |---|---|---|---|
-| `lan` | the chosen LAN address (default loopback) | that address | required off loopback: the device token must not cross the LAN in clear text |
+| `lan` | every ticked address (default loopback) | the primary ticked address | required on a **public** address; a **private** one (RFC 1918, CGNAT, ULA, link-local) may listen in plaintext, because a home NAS usually has no certificate and the iOS client allows cleartext only for local networks (`NSAllowsLocalNetworking`) |
 | `overlay` | the chosen Tailscale/ZeroTier address | that address | optional on a recognised overlay range, because the overlay encrypts the hop; required on any other address |
 | `reverse-proxy` | loopback only | `publicOrigin` | terminated by the operator's proxy; the listener stays plaintext on loopback |
+
+Several addresses may be selected at once: the settings page renders them as
+checkboxes, each becomes its own listener on the shared `listenPort`, and the
+pairing card lets you pick which one the QR code carries (a phone on the LAN and
+a phone on the tailnet dial different origins). One address failing to bind does
+not take the others down; `state().failures` names it and the page shows why.
 
 `GET /api/ios-access/network` returns the candidate addresses (non-loopback
 IPv4/IPv6, classified `lan`, `tailscale` from `100.64.0.0/10`, `zerotier` from
@@ -107,7 +113,8 @@ IPv4/IPv6, classified `lan`, `tailscale` from `100.64.0.0/10`, `zerotier` from
 and the authorities the trusted-host fence needs. Preference order for the
 default is Tailscale, LAN, ZeroTier, other, Docker, IPv4 first.
 
-`POST /api/ios-access/network/select` with `{ mode, bindAddress, publicOrigin? }`
+`POST /api/ios-access/network/select` with `{ mode, bindAddresses, publicOrigin? }`
+(`bindAddress` is still accepted as a one-element shorthand)
 validates the selection, rebinds the listener (restoring the previous bind if
 the new one fails with `409 REBIND_FAILED`), persists it, updates
 `connection.trustedHosts`, and restarts discovery. Every rejection is

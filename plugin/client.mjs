@@ -78,6 +78,16 @@ window.__ModuleLoader__.load({
       saveNetwork: 'Save network',
       saving: 'Saving…',
       saved: 'Saved',
+      pairAddress: 'Pairing address',
+      bindFailures: 'These addresses could not be bound:',
+      reverseProxyLoopbackOnly: 'Reverse-proxy mode listens on loopback only; unselect {list}.',
+      selectOneAddress: 'Tick at least one address to listen on.',
+      bindAddressMultiple: 'tick every address a phone may use',
+      loopbackOnly: 'Loopback is only reachable from this host. A phone needs a LAN address, an overlay address or a public origin.',
+      lanNeedsTls: 'LAN mode refuses a plaintext listener on a public address: the device token must not cross the internet in clear text. {address} needs TLS material (tls.mode "provided" with tls.certFile and tls.keyFile); the current value is "{tls}". Private addresses such as 192.168.x.x or 10.x.x.x listen in plaintext.',
+      overlayNeedsTls: '{address} is a {kind} address, not a Tailscale or ZeroTier one, so overlay mode also needs TLS material. Use reverse-proxy mode instead if a phone must reach this host from outside.',
+      publicOriginRequired: 'Reverse-proxy mode needs the public https origin the phone will dial, for example https://dsh.example.com.',
+      blocked: 'This selection cannot be saved yet:',
     }
 
     const zh = {
@@ -141,6 +151,16 @@ window.__ModuleLoader__.load({
       saveNetwork: '保存网络',
       saving: '正在保存…',
       saved: '已保存',
+      bindAddressMultiple: '勾选手机可能用到的每个地址',
+      selectOneAddress: '至少勾选一个地址。',
+      reverseProxyLoopbackOnly: '反向代理模式只监听回环地址，请取消勾选 {list}。',
+      bindFailures: '这些地址无法绑定：',
+      pairAddress: '配对地址',
+      loopbackOnly: '仅本机监听只有这台机器能连；手机需要一个局域网地址、Overlay 地址或公网 origin。',
+      lanNeedsTls: '局域网模式拒绝在公网地址上明文监听：设备令牌不能以明文穿越公网。{address} 需要 TLS（tls.mode "provided" 加上 tls.certFile 与 tls.keyFile），当前值是「{tls}」。像 192.168.x.x、10.x.x.x 这样的私有地址可以直接明文监听。',
+      overlayNeedsTls: '{address} 属于 {kind} 地址，不是 Tailscale / ZeroTier 地址，因此 Overlay 模式同样需要 TLS 材料。如果手机要从外网连入，请改用反向代理模式。',
+      publicOriginRequired: '反向代理模式需要填手机将要访问的公网 https origin，例如 https://dsh.example.com。',
+      blocked: '当前选择还不能保存：',
     }
 
     /**
@@ -243,7 +263,19 @@ window.__ModuleLoader__.load({
       },
       table: { width: '100%', borderCollapse: 'collapse', fontSize: '12px' },
       cell: { textAlign: 'left', padding: '6px 8px', borderBottom: '1px solid var(--dsw-alias-border-l1)', verticalAlign: 'top' },
-      qr: { width: '180px', height: '180px', background: '#ffffff', borderRadius: '6px', padding: '6px' },
+      // A definite, non-shrinking box: the QR SVG is fluid (`width="100%"`),
+      // so it fills this box instead of overflowing into the pair-URL column.
+      qr: {
+        width: '180px',
+        height: '180px',
+        flex: '0 0 180px',
+        boxSizing: 'border-box',
+        background: '#ffffff',
+        borderRadius: '6px',
+        padding: '6px',
+        overflow: 'hidden',
+        alignSelf: 'flex-start',
+      },
       error: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' },
     }
 
@@ -256,15 +288,25 @@ window.__ModuleLoader__.load({
     function NetworkSection(props) {
       const t = props.t
       const network = props.network
+      /** Every selected address; a phone may reach this host on more than one. */
+      const currentAddresses = () => (Array.isArray(network.listeners) && network.listeners.length > 0
+        ? network.listeners.map(listener => listener.bindAddress)
+        : [network.profile.bindAddress])
       const [mode, setMode] = useState(network.profile.mode)
-      const [bindAddress, setBindAddress] = useState(network.profile.bindAddress)
+      const [bindAddresses, setBindAddresses] = useState(currentAddresses)
       const [publicOrigin, setPublicOrigin] = useState(network.profile.publicOrigin ?? '')
 
       useEffect(() => {
         setMode(network.profile.mode)
-        setBindAddress(network.profile.bindAddress)
+        setBindAddresses(currentAddresses())
         setPublicOrigin(network.profile.publicOrigin ?? '')
       }, [network])
+
+      const toggleAddress = (address) => {
+        setBindAddresses(current => (current.includes(address)
+          ? current.filter(entry => entry !== address)
+          : [...current, address]))
+      }
 
       const choices = [
         { address: '127.0.0.1', label: translate(t, 'bindAddressLoopback') },
@@ -275,6 +317,35 @@ window.__ModuleLoader__.load({
         ['overlay', translate(t, 'modeOverlay')],
         ['reverse-proxy', translate(t, 'modeReverseProxy')],
       ]
+      // Explain *before* the request why a selection cannot be saved. The server
+      // rejects these combinations on purpose (`resolveProfile`), and a bare
+      // "request failed" for every choice made the page look broken.
+      const tlsMode = network.profile.tls?.mode ?? 'disabled'
+      const tlsProvided = tlsMode === 'provided'
+      const blockers = []
+      if (mode === 'reverse-proxy') {
+        const dialled = bindAddresses.filter(address => address !== '127.0.0.1')
+        if (dialled.length > 0) blockers.push(translate(t, 'reverseProxyLoopbackOnly', { list: dialled.join(', ') }))
+        if (publicOrigin.trim() === '') blockers.push(translate(t, 'publicOriginRequired'))
+      } else {
+        if (bindAddresses.length === 0) blockers.push(translate(t, 'selectOneAddress'))
+        for (const address of bindAddresses) {
+          if (address === '127.0.0.1') continue
+          const candidate = network.candidates.find(entry => entry.address === address)
+          const isPrivate = candidate === undefined ? true : candidate.private !== false
+          if (mode === 'lan' && !tlsProvided && !isPrivate) {
+            blockers.push(translate(t, 'lanNeedsTls', { address, tls: tlsMode }))
+          }
+          if (mode === 'overlay' && !tlsProvided) {
+            const kind = candidate?.kind ?? 'other'
+            if (kind !== 'tailscale' && kind !== 'zerotier') {
+              blockers.push(translate(t, 'overlayNeedsTls', { address, kind }))
+            }
+          }
+        }
+      }
+      const loopbackWarning = mode !== 'reverse-proxy' && bindAddresses.length === 1 && bindAddresses[0] === '127.0.0.1'
+      const failures = Array.isArray(network.failures) ? network.failures : []
       const mdnsText = network.mdns.running
         ? translate(t, 'mdnsRunning', { hostname: network.mdns.hostname })
         : network.mdns.enabled
@@ -285,7 +356,9 @@ window.__ModuleLoader__.load({
         h('div', { style: styles.between },
           h('div', { style: styles.title }, translate(t, 'network')),
           h('span', { style: styles.meta },
-            `${translate(t, 'currentProfile')}: ${network.profile.mode} · ${network.profile.bindAddress} · ${network.origin}`),
+            `${translate(t, 'currentProfile')}: ${network.profile.mode} · `
+            + `${(Array.isArray(network.listeners) ? network.listeners.map(listener => listener.bindAddress) : [network.profile.bindAddress]).join(', ')} · `
+            + network.origin),
         ),
         h('div', { style: styles.hint }, translate(t, 'networkHint')),
         h('div', { style: styles.row },
@@ -301,10 +374,10 @@ window.__ModuleLoader__.load({
                 // listens on loopback, and an overlay starts from an address
                 // that can actually be dialled.
                 if (value === 'reverse-proxy') {
-                  setBindAddress('127.0.0.1')
-                } else if (value === 'overlay' && bindAddress === '127.0.0.1') {
+                  setBindAddresses(['127.0.0.1'])
+                } else if (value === 'overlay' && bindAddresses.every(address => address === '127.0.0.1')) {
                   const dialable = network.candidates.find(candidate => candidate.address !== '127.0.0.1')
-                  if (dialable !== undefined) setBindAddress(dialable.address)
+                  if (dialable !== undefined) setBindAddresses([dialable.address])
                 }
               },
             }),
@@ -324,12 +397,15 @@ window.__ModuleLoader__.load({
         ) : null,
         h('div', { style: styles.row },
           h('span', { style: styles.meta }, translate(t, 'bindAddress')),
+          h('span', { style: styles.hint }, translate(t, 'bindAddressMultiple')),
+          // Checkboxes, not radios: one listener per selected address, so a
+          // phone on the LAN and a phone on the overlay can both connect.
           ...choices.map(choice => h('label', { key: choice.address, style: styles.row },
             h('input', {
-              type: 'radio',
-              name: 'ios-access-bind',
-              checked: bindAddress === choice.address,
-              onChange: () => setBindAddress(choice.address),
+              type: 'checkbox',
+              checked: bindAddresses.includes(choice.address),
+              onChange: () => toggleAddress(choice.address),
+              disabled: mode === 'reverse-proxy',
             }),
             h('span', null, choice.label),
           )),
@@ -346,14 +422,24 @@ window.__ModuleLoader__.load({
           ? h('div', { style: styles.error }, translate(t, 'trustedHostsRestart', { list: network.trustedHosts.required.join(', ') }))
           : null,
         mode === 'reverse-proxy' ? h('div', { style: styles.error }, translate(t, 'reverseProxyWarning')) : null,
+        loopbackWarning ? h('div', { style: styles.hint }, translate(t, 'loopbackOnly')) : null,
+        failures.length === 0 ? null : h('div', { style: styles.error },
+          h('div', null, translate(t, 'bindFailures')),
+          ...failures.map(failure => h('div', { key: failure.address },
+            `· ${failure.address}: ${failure.message}`)),
+        ),
+        blockers.length === 0 ? null : h('div', { style: styles.error },
+          h('div', null, translate(t, 'blocked')),
+          ...blockers.map((blocker, index) => h('div', { key: String(index) }, `· ${blocker}`)),
+        ),
         h('div', { style: styles.row },
           h('button', {
             type: 'button',
             style: styles.primary,
-            disabled: props.busy,
+            disabled: props.busy || blockers.length > 0,
             onClick: () => props.onSave({
               mode,
-              bindAddress,
+              bindAddresses,
               publicOrigin: mode === 'reverse-proxy' ? publicOrigin : undefined,
             }),
           }, translate(t, props.busy ? 'saving' : 'saveNetwork')),
@@ -375,6 +461,9 @@ window.__ModuleLoader__.load({
       const [copied, setCopied] = useState(false)
       const [network, setNetwork] = useState(undefined)
       const [networkSaved, setNetworkSaved] = useState(false)
+      // Which bound address the next pairing link should carry; the phone may be
+      // on the LAN while this host also listens on an overlay.
+      const [pairAddress, setPairAddress] = useState(undefined)
       const mounted = useRef(true)
 
       const refresh = useCallback(async () => {
@@ -413,10 +502,17 @@ window.__ModuleLoader__.load({
       const current = Math.min(page, pages - 1)
       const visible = filtered.slice(current * PAGE_SIZE, current * PAGE_SIZE + PAGE_SIZE)
 
+      const boundListeners = Array.isArray(network?.listeners) ? network.listeners : []
+      const pairTarget = pairAddress
+        ?? (boundListeners.find(listener => !listener.loopback) ?? boundListeners[0])?.bindAddress
+
       const openPairing = async () => {
         setBusy(true)
         try {
-          const body = await call('/pairing/open', { method: 'POST', body: JSON.stringify({}) })
+          const body = await call('/pairing/open', {
+            method: 'POST',
+            body: JSON.stringify(pairTarget === undefined ? {} : { address: pairTarget }),
+          })
           if (mounted.current) setPairing(body)
           setError(undefined)
         } catch (cause) {
@@ -469,6 +565,7 @@ window.__ModuleLoader__.load({
           if (mounted.current) {
             setNetwork(body)
             setPairing(undefined)
+            setPairAddress(undefined)
             setCopied(false)
             setNetworkSaved(true)
             setTimeout(() => { if (mounted.current) setNetworkSaved(false) }, 1_500)
@@ -514,6 +611,18 @@ window.__ModuleLoader__.load({
               : h('button', { type: 'button', style: styles.button, onClick: () => { setPairing(undefined); setCopied(false) } }, translate(t, 'closePairing')),
           ),
           h('div', { style: styles.hint }, translate(t, 'pairingHint')),
+          boundListeners.length <= 1 ? null : h('div', { style: styles.row },
+            h('span', { style: styles.meta }, translate(t, 'pairAddress')),
+            ...boundListeners.map(listener => h('label', { key: listener.bindAddress, style: styles.row },
+              h('input', {
+                type: 'radio',
+                name: 'ios-access-pair-address',
+                checked: pairTarget === listener.bindAddress,
+                onChange: () => { setPairAddress(listener.bindAddress); setPairing(undefined) },
+              }),
+              h('span', null, `${listener.bindAddress} · ${listener.origin}`),
+            )),
+          ),
           pairing === undefined ? null : h('div', { style: styles.row },
             h('div', { style: styles.qr, 'aria-hidden': true, dangerouslySetInnerHTML: { __html: pairing.qrSvg } }),
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 } },

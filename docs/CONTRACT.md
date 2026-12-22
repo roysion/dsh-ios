@@ -192,6 +192,8 @@ enum HostEvent { case ready(clientId: String), emit(JSONValue), approval(Approva
 | 项 | 约定 |
 |---|---|
 | 候选地址 | 启动时枚举所有非回环 IPv4/IPv6，并识别 tailscale(`100.x`)、zerotier(`10.147.x`)、zeroconf `.local`、以及容器内地址；用户从列表选一个绑哪个 |
+| 多地址 | 一次选择可勾选**多个**地址，每个地址一个监听器（共用 `listenPort`），所以同一台机器可以同时被局域网里的手机和 tailnet 里的手机连上。`POST /network/select` 用 `bindAddresses: string[]` 表达；单个 `bindAddress` 仍然接受（等价于长度 1） |
+| 明文边界 | 明文监听**只允许私有地址**（回环、RFC 1918、link-local、CGNAT `100.64/10`、IPv6 ULA/link-local）；公网地址仍然强制 `tls.mode: "provided"`。理由是家用 NAS 通常没有证书，而 iOS 客户端用 `NSAllowsLocalNetworking` 只对本地网络放开明文，公网 origin 依旧必须 https |
 | trustedHosts | 选定的每个 address/origin 都写进 `connection.trustedHosts`；`webServer.host` 绑**具体字面量**（拒绝 0.0.0.0 通配与 `*`） |
 | 发现 | 若平台提供 mDNS，则发布 `_dships._tcp` 服务（Linux=Avahi/dbus，macOS=Bonjour，Windows=Bonjour（iTunes）自带，NAS=Avahi 套件）；客户端用 `NWBrowser`/Bonjour 扫到即可免输 IP。**没有 mDNS 时**退回手动输入与 QR 里的地址 |
 | 公网 | 不自建隧道服务。用户自备：Caddy/nginx 反代 + 受信 TLS 证书，或 tailscale/zerotier overlay；此时 QR 携带的是**公网 origin**而不是 LAN IP。v1 不做 cloudflared/cpolar/frp 托管 |

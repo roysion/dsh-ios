@@ -4,7 +4,7 @@ A native iOS companion for [DeepSeek Harness](https://github.com/deepseek-ai/DSH
 
 This repository ships two things:
 
-- **`plugin/`** - `dsh-ios-access`, a pure-ESM DSH plugin bundle. It runs a LAN/TLS listener on your DSH host, does QR-code device pairing, keeps an unlimited device registry, and reverse-proxies the app's requests into DSH's own API with the right owner identity.
+- **`plugin/`** - `dsh-ios-access`, a pure-ESM DSH plugin bundle. It runs the listener your phone connects to (one per selected address: a LAN address in plaintext, a tailnet address, or loopback behind your own HTTPS proxy), does QR-code device pairing, keeps an unlimited device registry, and reverse-proxies the app's requests into DSH's own API with the right owner identity.
 - **`ios/`** - DshIOS, a SwiftUI iOS client (iOS 16+, no third-party dependencies). It pairs by scanning a QR code and then streams chat, approvals, and questions over an authenticated WebSocket.
 
 The exact wire protocol is frozen in [`docs/CONTRACT.md`](docs/CONTRACT.md). That file is the single source of truth; if the plugin and the app disagree, the contract is fixed first.
@@ -17,19 +17,19 @@ The exact wire protocol is frozen in [`docs/CONTRACT.md`](docs/CONTRACT.md). Tha
 
 ### 1. Add the plugin to your DSH host
 
-The plugin is published to the public npm registry as `dsh-ios-access`. Install it
-as a DSH bundle:
+The plugin is **not on npm yet**: the
+[Publish Plugin to npm](.github/workflows/plugin-publish.yml) workflow is ready
+but needs an `NPM_TOKEN` secret, so no release has been published to the
+registry. Install it from a local checkout instead:
 
 ```
-plugin_manager install_bundle dsh-ios-access
+plugin_manager install_bundle link:/absolute/path/to/dsh-ios/plugin
 ```
 
-Registry publishing (the [Publish Plugin to npm](.github/workflows/plugin-publish.yml)
-workflow) is the only self-updating install path. The DSH host on the NAS this
-project targets has no `git` binary, so `install_bundle` must resolve against the
-registry (or an absolute local path), never a git URL. See
-[`docs/INSTALL.md`](docs/INSTALL.md) for how signing secrets are wired if you
-self-publish.
+Once the repository has the secret, `plugin_manager install_bundle dsh-ios-access`
+becomes the self-updating path. The DSH host on the NAS this project targets has
+no `git` binary, so `install_bundle` must resolve against the registry or an
+absolute local path, never a git URL.
 
 ### 2. Install the app on your iPhone
 

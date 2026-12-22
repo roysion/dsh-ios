@@ -141,7 +141,23 @@ export async function startAccess(overrides = {}, { publishToken = true, network
     upstreamOrigin: () => new URL(fake.origin),
     network,
   })
-  if (rebind !== undefined) app.hooks.rebind = rebind
+  if (rebind !== undefined) {
+    // The controller now rebinds a *set* of listeners; a stub written for one
+    // address keeps working and the set is reported back in the new shape.
+    app.hooks.rebind = async (profiles) => {
+      const list = Array.isArray(profiles) ? profiles : [profiles]
+      const bound = []
+      let host = '127.0.0.1'
+      let port = app.listen.port
+      for (const profile of list) {
+        const result = await rebind(profile)
+        bound.push(profile)
+        host = result.host
+        port = result.port
+      }
+      return { bound, failures: [], host, port }
+    }
+  }
   const server = createListener(app)
   app.server = server
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve) })

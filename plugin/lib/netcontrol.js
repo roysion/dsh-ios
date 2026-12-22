@@ -14,17 +14,21 @@ import { hostname as osHostname } from 'node:os'
 
 import { createPublisher } from './mdns.js'
 import { defaultCandidate, detectMdns, enumerateCandidates } from './netinfo.js'
-import { originWithPort, resolveProfile } from './proxyprofile.js'
+import { MAX_LISTENERS, originWithPort, resolveProfile } from './proxyprofile.js'
 import { isLoopbackAddress, writeFileAtomic } from './util.js'
 
-/** Version of the `settings.json` payload this release writes. */
-export const SETTINGS_VERSION = 1
+/**
+ * Version of the `settings.json` payload this release writes.
+ * 2 added `profile.listeners` so one selection can bind several addresses;
+ * version 1 files (a single `bindAddress`) still load.
+ */
+export const SETTINGS_VERSION = 2
 
 /**
  * Read the persisted network selection.
  * @param {string} file - absolute `settings.json` path.
  * @param {any} logger - diagnostics sink.
- * @returns {Promise<{mode?: string, bindAddress?: string, publicOrigin?: string|null}|undefined>} the saved selection, when present and readable.
+ * @returns {Promise<{mode?: string, bindAddresses?: string[], publicOrigin?: string|null}|undefined>} the saved selection, when present and readable.
  */
 export async function loadSettings(file, logger) {
   let text
@@ -46,7 +50,13 @@ export async function loadSettings(file, logger) {
   if (profile === null || typeof profile !== 'object' || Array.isArray(profile)) return undefined
   const selection = {}
   if (typeof profile.mode === 'string') selection.mode = profile.mode
-  if (typeof profile.bindAddress === 'string') selection.bindAddress = profile.bindAddress
+  // Version 2 records `listeners` (several addresses at once); version 1 recorded
+  // a single `bindAddress`, which is exactly one listener.
+  const named = Array.isArray(profile.listeners) && profile.listeners.length > 0
+    ? profile.listeners.map(entry => (entry !== null && typeof entry === 'object' ? entry.bindAddress : undefined))
+    : [typeof profile.bindAddress === 'string' ? profile.bindAddress : undefined]
+  const addresses = named.filter(address => typeof address === 'string' && address !== '')
+  if (addresses.length > 0) selection.bindAddresses = addresses
   if (typeof profile.publicOrigin === 'string') selection.publicOrigin = profile.publicOrigin
   else if (profile.publicOrigin === null) selection.publicOrigin = null
   return selection
@@ -55,7 +65,7 @@ export async function loadSettings(file, logger) {
 /**
  * Persist the network selection atomically, owner-only.
  * @param {string} file - absolute `settings.json` path.
- * @param {{mode: string, bindAddress: string, publicOrigin: string|null}} selection - selection to persist.
+ * @param {{mode: string, bindAddresses: string[], publicOrigin: string|null}} selection - selection to persist.
  * @param {() => number} [now] - clock, for tests.
  * @returns {Promise<void>} resolves once the file is durable.
  */
@@ -64,8 +74,14 @@ export async function saveSettings(file, selection, now = Date.now) {
     version: SETTINGS_VERSION,
     profile: {
       mode: selection.mode,
-      bindAddress: selection.bindAddress,
       publicOrigin: selection.publicOrigin ?? null,
+      // Every listener shares the mode and the public origin; only the address
+      // differs, so the file stays readable by a human.
+      listeners: selection.bindAddresses.map(bindAddress => ({
+        bindAddress,
+        mode: selection.mode,
+        publicOrigin: selection.publicOrigin ?? null,
+      })),
     },
     updatedAt: now(),
   }
@@ -158,7 +174,20 @@ export function createNetworkController({
   now = Date.now,
 }) {
   /** @type {any} */
+  let listeners = [config.profile]
+  /** @type {any} */
   let profile = config.profile
+  /** Addresses the last selection asked for but could not bind. */
+  /** @type {{address: string, message: string}[]} */
+  let failures = []
+
+  /**
+   * The listener whose origin goes into the QR code and the pair link: the first
+   * non-loopback address, because a loopback origin is only dialable here.
+   * @param {any[]} list - resolved profiles, in selection order.
+   * @returns {any} the primary profile.
+   */
+  const primaryOf = (list) => list.find((entry) => !entry.loopback) ?? list[0]
   let publisher
   /** @type {ReturnType<typeof detectMdns>|undefined} */
   let capability
@@ -288,11 +317,30 @@ export function createNetworkController({
   })
 
   /**
+   * One listener as the settings page needs it: the address a phone dials and
+   * the origin that goes into its pairing link.
+   * @param {any} listener - resolved profile of that listener.
+   * @returns {object} the per-listener view.
+   */
+  const listenerState = (listener) => ({
+    mode: listener.mode,
+    bindAddress: listener.bindAddress,
+    origin: originWithPort(listener, port()),
+    tls: { mode: listener.tls.mode },
+    loopback: listener.loopback,
+    publicOrigin: listener.publicOrigin,
+  })
+
+  /**
    * @returns {object} the management-facing network state.
    */
   const state = () => ({
     candidates: candidates(),
+    // `profile` stays the primary listener so an older page keeps working;
+    // `listeners` is the full set, in selection order.
     profile: profileState(),
+    listeners: listeners.map(listenerState),
+    failures,
     origin: originWithPort(profile, port()),
     pairOrigin: originWithPort(profile, port()),
     listen: { host: app.listen.host, port: port() },
@@ -305,79 +353,123 @@ export function createNetworkController({
    * @param {object} body - `{mode, bindAddress, publicOrigin?}`.
    * @returns {Promise<object>} the new network state.
    */
-  const select = async (body) => {
-    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-      throw Object.assign(new Error('the selection must be a JSON object'), { code: 'BAD_REQUEST' })
-    }
+  /**
+   * Resolve one selection into its listener set. Every address is validated so
+   * the reply names the field that is wrong, and duplicates collapse.
+   * @param {object} body - `{mode, bindAddresses | bindAddress, publicOrigin?}`.
+   * @returns {any[]} one resolved profile per address.
+   */
+  const resolveSelection = (body) => {
     const mode = body.mode === undefined ? profile.mode : body.mode
     const available = candidates()
-    let bindAddress = body.bindAddress
-    if (bindAddress === undefined) {
-      bindAddress = mode === 'reverse-proxy'
-        ? '127.0.0.1'
-        : (defaultCandidate(available)?.address ?? profile.bindAddress)
+    const requested = Array.isArray(body.bindAddresses)
+      ? body.bindAddresses
+      : (body.bindAddress === undefined
+        ? [mode === 'reverse-proxy'
+          ? '127.0.0.1'
+          : (defaultCandidate(available)?.address ?? profile.bindAddress)]
+        : [body.bindAddress])
+    if (requested.length === 0) {
+      throw Object.assign(new Error('bindAddresses must name at least one address'), { code: 'BAD_REQUEST' })
     }
-    if (typeof bindAddress !== 'string' || bindAddress === '') {
-      throw Object.assign(new Error('bindAddress must be a non-empty address literal'), { code: 'BAD_REQUEST' })
+    /** @type {string[]} */
+    const addresses = []
+    for (const entry of requested) {
+      if (typeof entry !== 'string' || entry === '') {
+        throw Object.assign(new Error('bindAddresses must contain non-empty address literals'), { code: 'BAD_REQUEST' })
+      }
+      if (addresses.includes(entry)) continue
+      if (!isLoopbackAddress(entry) && !available.some((candidate) => candidate.address === entry)) {
+        throw Object.assign(
+          new Error(`bindAddress ${entry} is not an address of this host; choose one from the candidate list`),
+          { code: 'BAD_REQUEST' },
+        )
+      }
+      addresses.push(entry)
     }
-    if (!isLoopbackAddress(bindAddress) && !available.some((entry) => entry.address === bindAddress)) {
+    if (addresses.length > MAX_LISTENERS) {
       throw Object.assign(
-        new Error(`bindAddress ${bindAddress} is not an address of this host; choose one from the candidate list`),
+        new Error(`at most ${String(MAX_LISTENERS)} addresses can be listened on at once`),
         { code: 'BAD_REQUEST' },
       )
     }
-    const candidate = available.find((entry) => entry.address === bindAddress)
     let publicOrigin = body.publicOrigin
     if (publicOrigin === undefined) {
       // Carrying the current origin forward lets a caller change only the mode.
       publicOrigin = mode === 'reverse-proxy' ? profile.publicOrigin : null
     }
-    let next = resolveProfile({
+    return addresses.map((bindAddress, index) => resolveProfile({
       mode,
       bindAddress,
       listenPort: config.listenPort,
       publicOrigin,
       tls: config.tls,
-      kind: candidate?.kind,
-      trustedAuthority: config.profile.pairAuthority,
-    })
-    const previous = profile
-    let bound = { host: next.bindAddress, port: port() }
+      kind: available.find((candidate) => candidate.address === bindAddress)?.kind,
+      // The operator's `trustedAuthorities[0]` override belongs to the primary.
+      trustedAuthority: index === 0 ? config.profile.pairAuthority : undefined,
+    }))
+  }
+
+  /**
+   * Validate, apply and persist one selection. Several addresses may be selected
+   * at once: each becomes its own listener, all on the configured port.
+   * @param {object} body - `{mode, bindAddresses, publicOrigin?}`.
+   * @returns {Promise<object>} the new network state.
+   */
+  const select = async (body) => {
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      throw Object.assign(new Error('the selection must be a JSON object'), { code: 'BAD_REQUEST' })
+    }
+    const next = resolveSelection(body)
+    const previous = { profile, listeners, failures }
+    let result
     if (typeof app.hooks?.rebind === 'function') {
       try {
-        const result = await app.hooks.rebind(next)
-        if (result !== undefined) bound = result
+        result = await app.hooks.rebind(next)
       } catch (error) {
-        profile = previous
+        profile = previous.profile
+        listeners = previous.listeners
+        failures = previous.failures
         throw Object.assign(
-          new Error(`cannot listen on ${next.bindAddress}: ${error instanceof Error ? error.message : String(error)}`),
+          new Error(`cannot listen on ${next.map((entry) => entry.bindAddress).join(', ')}: ${error instanceof Error ? error.message : String(error)}`),
           { code: 'REBIND_FAILED' },
         )
       }
     }
-    // A port-0 row asks the OS for a port, so the authority only exists after
-    // the bind; rebuilding the profile keeps trustedHosts and the QR in step
-    // with the port the listener actually holds.
-    const effectivePort = config.listenPort === 0 ? (bound.port ?? port()) : config.listenPort
-    if (effectivePort !== next.listenPort) {
-      next = resolveProfile({
-        mode,
-        bindAddress,
-        listenPort: effectivePort,
-        publicOrigin,
-        tls: config.tls,
-        kind: candidate?.kind,
-        trustedAuthority: config.profile.pairAuthority,
-      })
+    const bound = Array.isArray(result?.bound) ? result.bound : next
+    if (bound.length === 0) {
+      profile = previous.profile
+      listeners = previous.listeners
+      failures = previous.failures
+      throw Object.assign(new Error('no listener could be bound'), { code: 'REBIND_FAILED' })
     }
-    profile = next
-    app.listen.host = bound.host ?? next.bindAddress
-    app.listen.port = bound.port ?? app.listen.port
+    // A port-0 row asks the OS for a port, so the authority only exists after the
+    // bind; rebuilding the profiles keeps trustedHosts and the QR in step with
+    // the port the listeners actually hold.
+    const effectivePort = config.listenPort === 0 ? (result?.port ?? port()) : config.listenPort
+    const resolved = effectivePort === bound[0].listenPort
+      ? bound
+      : bound.map((entry) => resolveProfile({
+        mode: entry.mode,
+        bindAddress: entry.bindAddress,
+        listenPort: effectivePort,
+        publicOrigin: entry.publicOrigin,
+        tls: config.tls,
+        kind: candidates().find((candidate) => candidate.address === entry.bindAddress)?.kind,
+        trustedAuthority: entry.pairAuthority,
+      }))
+    listeners = resolved
+    profile = primaryOf(resolved)
+    failures = Array.isArray(result?.failures) ? result.failures : []
+    // The listener manager already records the primary socket; doing it here as
+    // well keeps a stand-in rebind (tests, embedded hosts) consistent.
+    if (typeof result?.host === 'string') app.listen.host = result.host
+    if (typeof result?.port === 'number' && result.port > 0) app.listen.port = result.port
     try {
       await saveSettings(config.settingsFile, {
-        mode: next.mode,
-        bindAddress: next.bindAddress,
-        publicOrigin: next.publicOrigin,
+        mode: profile.mode,
+        bindAddresses: resolved.map((entry) => entry.bindAddress),
+        publicOrigin: profile.publicOrigin,
       }, now)
     } catch (error) {
       logger?.warn?.('ios-access: cannot persist the network selection', error)
@@ -394,6 +486,29 @@ export function createNetworkController({
     origin: () => originWithPort(profile, port()),
     /** Alias used by the pairing reply; identical to {@link origin}. */
     pairOrigin: () => originWithPort(profile, port()),
+    /** Every bound listener, in selection order. */
+    listeners: () => listeners,
+    /**
+     * The origin of one bound address, falling back to the primary.
+     * @param {string} [address] - a `bindAddress` from `state().listeners`.
+     * @returns {string} the origin that address serves.
+     */
+    originFor(address) {
+      const found = typeof address === 'string' && address !== ''
+        ? listeners.find((entry) => entry.bindAddress === address)
+        : undefined
+      return originWithPort(found ?? profile, port())
+    },
+    /**
+     * Record the listener set the boot path is about to bind, so `state()`
+     * answers with the configured selection before the first selection request.
+     * @param {any[]} list - resolved profiles from the boot configuration.
+     */
+    begin(list) {
+      if (!Array.isArray(list) || list.length === 0) return
+      listeners = list
+      profile = primaryOf(list)
+    },
     candidates,
     state,
     syncTrustedHosts,

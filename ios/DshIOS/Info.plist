@@ -58,6 +58,17 @@
 	<!-- The host listener is reached over the LAN (or a tailnet address). -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>在同一局域网内查找并连接你的 DSH 主机。</string>
+	<!--
+	  A home NAS usually has no certificate, so the plugin may listen in
+	  plaintext on a private address (192.168/10.x/CGNAT/ULA). ATS blocks
+	  cleartext by default; this key allows it for local-network destinations
+	  only, so a public origin still has to be https.
+	-->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_dships._tcp</string>

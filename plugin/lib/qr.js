@@ -429,37 +429,51 @@ function xml(text) {
 
 /**
  * Render a payload as a self-contained SVG with a quiet zone.
+ *
+ * Sizing: the SVG is *fluid* by default — `width="100%" height="100%"` plus
+ * `preserveAspectRatio` — so the element that embeds it owns the size. A fixed
+ * pixel size larger than its container used to overflow the settings card and
+ * paint over the neighbouring text; the page now just sizes the box. Pass
+ * `size` when a fixed pixel square is genuinely wanted (docs, screenshots,
+ * tests).
  * @param {string} text - payload text.
  * @param {object} [options] - rendering options.
  * @param {'L'|'M'} [options.ec] - error-correction level.
  * @param {number} [options.margin] - quiet-zone width in modules, default 4.
- * @param {number} [options.scale] - pixel size of one module, default 6.
+ * @param {number} [options.size] - fixed pixel width and height; fluid when omitted.
  * @param {string} [options.dark] - dark module colour.
  * @param {string} [options.light] - background colour.
  * @param {string} [options.title] - accessible title.
  * @returns {string} an `<svg>` document fragment.
  */
-export function qrSvg(text, { ec = 'M', margin = 4, scale = 6, dark = '#000000', light = '#ffffff', title } = {}) {
-  const { size, modules } = encodeQr(text, { ec })
-  const extent = size + margin * 2
+export function qrSvg(text, { ec = 'M', margin = 4, size, dark = '#000000', light = '#ffffff', title } = {}) {
+  const { size: modulesAcross, modules } = encodeQr(text, { ec })
+  const extent = modulesAcross + margin * 2
   const runs = []
-  for (let y = 0; y < size; y += 1) {
+  for (let y = 0; y < modulesAcross; y += 1) {
     let x = 0
-    while (x < size) {
+    while (x < modulesAcross) {
       if (!modules[y][x]) {
         x += 1
         continue
       }
       let width = 1
-      while (x + width < size && modules[y][x + width]) width += 1
+      while (x + width < modulesAcross && modules[y][x + width]) width += 1
       runs.push(`M${String(x + margin)} ${String(y + margin)}h${String(width)}v1h-${String(width)}z`)
       x += width
     }
   }
   const label = title === undefined ? '' : `<title>${xml(title)}</title>`
+  const fixed = typeof size === 'number' && Number.isFinite(size) && size > 0
+  // The inline `style` as well as the attributes: an embedding page cannot
+  // stretch the code, and `display:block` removes the inline-baseline gap.
+  const dimensions = fixed
+    ? ` width="${String(Math.round(size))}" height="${String(Math.round(size))}"`
+    : ' width="100%" height="100%" style="display:block;width:100%;height:100%"'
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${String(extent)} ${String(extent)}"`,
-    ` width="${String(extent * scale)}" height="${String(extent * scale)}"`,
+    ' preserveAspectRatio="xMidYMid meet"',
+    dimensions,
     ' role="img" shape-rendering="crispEdges">',
     label,
     `<rect width="${String(extent)}" height="${String(extent)}" fill="${xml(light)}"/>`,

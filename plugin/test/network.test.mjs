@@ -7,6 +7,7 @@ import { test } from 'node:test'
 
 import { resolveConfig } from '../lib/config.js'
 import { SETTINGS_VERSION, createTrustedHostsAdapter, loadSettings, saveSettings } from '../lib/netcontrol.js'
+import { resolveProfile } from '../lib/proxyprofile.js'
 import { handleManagement } from '../lib/routes.js'
 import { createListenerManager, createRuntime } from '../index.mjs'
 import { fakeRequest, fakeResponse, quietLogger, startAccess } from './harness.mjs'
@@ -20,7 +21,7 @@ const silentLogger = { info: () => {}, warn: () => {}, error: () => {} }
 const CANDIDATES = [
   {
     address: '192.168.1.9', family: 4, interface: 'eth0', kind: 'lan',
-    label: 'LAN 192.168.1.9 (eth0)',
+    label: 'LAN 192.168.1.9 (eth0)', private: true,
   },
   {
     address: '100.101.2.3', family: 4, interface: 'tailscale0', kind: 'tailscale',
@@ -123,8 +124,11 @@ test('an invalid selection is refused without touching the listener', async () =
     const port = harness.app.listen.port
     const cases = [
       [{ mode: 'overlay', bindAddress: '192.168.1.9' }, /only safe on a Tailscale or ZeroTier/u],
-      [{ mode: 'lan', bindAddress: '192.168.1.9' }, /device token must not cross the network/u],
+      [{ mode: 'lan', bindAddress: '10.99.99.99' }, /not an address of this host/u],
       [{ mode: 'lan', bindAddress: '8.8.8.8' }, /not an address of this host/u],
+      [{ mode: 'lan', bindAddresses: ['127.0.0.1', '10.99.99.99'] }, /not an address of this host/u],
+      [{ mode: 'lan', bindAddresses: [] }, /at least one address/u],
+      [{ mode: 'lan', bindAddresses: ['127.0.0.1', '127.0.0.1', ''] }, /non-empty address literals/u],
       [{ mode: 'reverse-proxy', publicOrigin: 'http://dsh.example.com' }, /must use https/u],
       [{ mode: 'reverse-proxy' }, /requires publicOrigin/u],
       [{ mode: 'carrier-pigeon' }, /mode must be one of/u],
@@ -175,10 +179,13 @@ test('selecting an overlay address rewrites the pairing origin and the fence', a
     assert.equal(Buffer.from(String(encoded), 'base64url').toString('utf8'), 'http://100.101.2.3:4002')
 
     const saved = await loadSettings(harness.app.config.settingsFile, quietLogger)
-    assert.deepEqual(saved, { mode: 'overlay', bindAddress: '100.101.2.3', publicOrigin: null })
+    assert.deepEqual(saved, { mode: 'overlay', bindAddresses: ['100.101.2.3'], publicOrigin: null })
+    assert.deepEqual(state.listeners.map((entry) => entry.bindAddress), ['100.101.2.3'])
+    assert.equal(state.listeners[0].origin, 'http://100.101.2.3:4002')
     const text = JSON.parse(await readFile(harness.app.config.settingsFile, 'utf8'))
     assert.equal(text.version, SETTINGS_VERSION)
-    assert.equal(text.profile.bindAddress, '100.101.2.3')
+    assert.equal(text.profile.mode, 'overlay')
+    assert.equal(text.profile.listeners[0].bindAddress, '100.101.2.3')
     assert.equal(typeof text.updatedAt, 'number')
   } finally {
     await harness.close()
@@ -304,15 +311,60 @@ test('a rebind failure restores the profile and reports REBIND_FAILED', async ()
   }
 })
 
+test('several addresses can be listened on at once', async () => {
+  const harness = await startAccess({}, {
+    network: { interfaces: () => CANDIDATES, detect: () => MDNS },
+    rebind: async (profile) => ({ host: profile.bindAddress, port: 4100 }),
+  })
+  try {
+    const response = await select(harness, { mode: 'lan', bindAddresses: ['192.168.1.9', '127.0.0.1'] })
+    assert.equal(response.status, 200)
+    const state = response.json()
+    assert.deepEqual(state.listeners.map((entry) => entry.bindAddress), ['192.168.1.9', '127.0.0.1'])
+    assert.deepEqual(
+      state.listeners.map((entry) => entry.origin),
+      ['http://192.168.1.9:4100', 'http://127.0.0.1:4100'],
+    )
+    // The primary is the first dialable address, so that is what the QR carries
+    // by default.
+    assert.equal(state.profile.bindAddress, '192.168.1.9')
+    assert.equal(state.origin, 'http://192.168.1.9:4100')
+
+    // The page may ask for a specific origin; every other listener stays offered.
+    const pairing = (await management(harness, {
+      method: 'POST',
+      url: '/api/ios-access/pairing/open',
+      headers: { 'content-type': 'application/json' },
+      body: { address: '127.0.0.1' },
+    })).json()
+    assert.equal(pairing.origin, 'http://127.0.0.1:4100')
+    assert.equal(pairing.address, '127.0.0.1')
+    assert.deepEqual(pairing.origins.map((entry) => entry.address), ['192.168.1.9', '127.0.0.1'])
+
+    const saved = await loadSettings(harness.app.config.settingsFile, quietLogger)
+    assert.deepEqual(saved.bindAddresses, ['192.168.1.9', '127.0.0.1'])
+  } finally {
+    await harness.close()
+  }
+})
+
 test('settings survive an unreadable file and a corrupt payload', async () => {
   const stateDir = await mkdtemp(join(tmpdir(), 'ios-access-network-'))
   const file = join(stateDir, 'settings.json')
   try {
     assert.equal(await loadSettings(file, quietLogger), undefined, 'an absent file is not an error')
-    await saveSettings(file, { mode: 'overlay', bindAddress: '100.101.2.3', publicOrigin: null }, () => 42)
+    await saveSettings(file, { mode: 'overlay', bindAddresses: ['100.101.2.3'], publicOrigin: null }, () => 42)
     assert.deepEqual(await loadSettings(file, quietLogger), {
-      mode: 'overlay', bindAddress: '100.101.2.3', publicOrigin: null,
+      mode: 'overlay', bindAddresses: ['100.101.2.3'], publicOrigin: null,
     })
+    // Several addresses persist together.
+    await saveSettings(file, { mode: 'lan', bindAddresses: ['192.168.1.9', '127.0.0.1'], publicOrigin: null }, () => 43)
+    assert.deepEqual(await loadSettings(file, quietLogger), {
+      mode: 'lan', bindAddresses: ['192.168.1.9', '127.0.0.1'], publicOrigin: null,
+    })
+    // A version-1 file still loads as one listener.
+    await writeFile(file, JSON.stringify({ version: 1, profile: { mode: 'overlay', bindAddress: '100.101.2.3' } }), 'utf8')
+    assert.deepEqual(await loadSettings(file, quietLogger), { mode: 'overlay', bindAddresses: ['100.101.2.3'] })
     await writeFile(file, '{not json', 'utf8')
     assert.equal(await loadSettings(file, silentLogger), undefined)
     await writeFile(file, JSON.stringify({ version: 1, profile: { mode: 'lan' } }), 'utf8')
@@ -395,12 +447,14 @@ test('the listener manager moves the socket, restores it after a failed bind, an
     request.end()
   })
   try {
-    await manager.start('127.0.0.1', 0)
+    const started = await manager.start([config.profile])
+    assert.deepEqual(started.bound.map((entry) => entry.bindAddress), ['127.0.0.1'])
+    assert.deepEqual(started.failures, [])
     const first = app.listen.port
     assert.ok(first > 0)
     assert.equal(await probe(`http://127.0.0.1:${String(first)}/ios/health`), 200)
 
-    const moved = await manager.rebind({ bindAddress: '127.0.0.1' })
+    const moved = await manager.rebind([config.profile])
     assert.equal(app.listen.port, moved.port)
     assert.equal(await probe(`http://127.0.0.1:${String(moved.port)}/ios/health`), 200)
     await assert.rejects(
@@ -411,7 +465,7 @@ test('the listener manager moves the socket, restores it after a failed bind, an
 
     const before = app.listen.port
     await assert.rejects(
-      () => manager.rebind({ bindAddress: '192.0.2.1' }),
+      () => manager.rebind([resolveProfile({ mode: 'lan', bindAddress: '10.99.99.99' })]),
       /EADDRNOTAVAIL|cannot|listen/u,
       'an address this host does not own cannot be bound',
     )
@@ -423,8 +477,20 @@ test('the listener manager moves the socket, restores it after a failed bind, an
     )
     assert.equal(typeof before, 'number')
 
+    // One port for the whole selection: with a port-0 row the first listener
+    // learns the port and the others must land on it, not on their own.
+    const pair = await manager.rebind([
+      resolveProfile({ mode: 'lan', bindAddress: '127.0.0.1' }),
+      resolveProfile({ mode: 'lan', bindAddress: '127.0.0.2' }),
+    ])
+    assert.equal(pair.bound.length, 2)
+    assert.equal(new Set(pair.bound.map((entry) => entry.port)).size, 1, 'every listener shares the port')
+    assert.equal(await probe(`http://127.0.0.1:${String(pair.port)}/ios/health`), 200)
+    assert.equal(await probe(`http://127.0.0.2:${String(pair.port)}/ios/health`), 200)
+
     await manager.stop()
     assert.equal(app.server, undefined)
+    assert.equal(app.servers, undefined)
     await assert.rejects(() => probe(`http://127.0.0.1:${String(app.listen.port)}/ios/health`))
   } finally {
     await manager.stop()
