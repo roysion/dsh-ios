@@ -304,3 +304,76 @@ install made from the Web GUI's Plugins page applies immediately. `pnpm` must be
 on the host's `PATH`, and `engines.dsh: ^0.3.0-rc.2` is checked before install.
 `tools/make-plugin-tgz.py` builds the tarball with nothing but the standard
 library (this host has no npm), and `docs/PLUGIN-INSTALL.md` is the long form.
+
+## Phase 9 — Field report 4: the freeze was the transcript rebuild
+
+The third field report's fix (memoised Markdown, throttled tail-follow, pump
+yields) did not stop the freeze, so this round went looking for what those fixes
+never touched. Two independent read-only audits of the chat path and of the rest
+of the app ran over the whole client; the top finding is below.
+
+### The defect
+
+`rebuildItems()` walks **every durable event** in the session, decodes each one,
+builds a fresh `ChatItem` (joining content arrays into strings) and assigns the
+whole array to the published `items`. It ran on **every streamed chunk**. On a
+real conversation (hundreds of events, big tool results) that is Θ(events) of
+main-thread work per token, and `items` changing re-evaluates the whole chat
+body, so the main thread never got a long enough window to draw or to route a
+touch: "after sending a message the screen is frozen, taps do nothing", and it
+gets worse the longer the session.
+
+| Fix | Where |
+|---|---|
+| a chunk now updates **only** the trailing draft row in place (`updateLiveDraft()`); the published `streamingText`/`streamingReasoning` became stored state | `Core/Projection.swift` |
+| a full rebuild is left to durable events, snapshots, stream start/end, approvals and errors — and to the rare case where streamed tool calls add a row | same |
+
+### Streams that died and never came back
+
+Found while tracing the same path; each one produces a screen that simply stops
+updating, with no error:
+
+| Defect | Fix |
+|---|---|
+| `session/follow` returned for good on `.closed` — which is what every host disconnect throws at every sink — and also on any non-retryable failure | `.closed` is treated as a plain disconnect (the outer loop waits for the next generation); other failures retry with backoff instead of ending the loop; only `needsPairing` gives up |
+| the `$events` pump never cleared `eventTask` when its `for await` ended, and `EventBus.finish()` is permanent — so after `disconnect()` the model was deaf forever (no `.ready`, therefore no new follow generation) | the pump clears its task when the loop ends, and `EventsStream.open()` replaces a finished bus with a fresh one |
+| `performConnect` cancelled the reconnect supervisor *before* the attempt and did not restart it on failure | the supervisor is restarted in the failure path, so one failed manual connect no longer leaves the app at "主机离线" until the screen is reopened |
+
+### Everything else this round
+
+| Area | Defect | Fix |
+|---|---|---|
+| attachments | `Data(contentsOf:)` **and** `base64EncodedString()` ran on the main actor inside `send` — a photo can be ~27 MB of base64, a multi-second freeze exactly when the user taps send | the read and the encode happen in `Task.detached` |
+| attachments | every file ever sent stayed in `tmp/` forever (iOS never reclaims app temp) | `AttachmentStaging` deletes the staged copy on removal and after a send, and sweeps leftovers at launch |
+| send | `guard !isSending else { return }` made a send that lost the race look like success, so the composer was cleared for a prompt that was never sent | it throws `send/busy` instead |
+| transcript | a long conversation opened at the top: `.onAppear`'s scroll runs before the `LazyVStack` lays anything out, and on a **re-entry** the model is cached so nothing asked to scroll at all | the first layout pass whose content is taller than the viewport pins to the tail, deferred out of the layout pass |
+| diagnostics | the log was in-memory only, and the failures worth diagnosing end in a force-quit | the log is appended to `Application Support/DshIOS/diagnostics.log` (256 KB, rotated) and replayed at launch |
+| diagnostics | nothing recorded the chat path, and a frozen screen cannot export anything | `load`, `connect`, `follow open/snapshot/error`, `send start/ok/failed`, `snapshot`, `stream start` are recorded; a **main-thread watchdog** appends `main thread unresponsive since …` and `recovered after Ns` from a background queue |
+| updates | two overlapping `check()` calls (launch + foreground + settings) could let the slower response overwrite the newer phase | `.checking` short-circuits |
+| updates | the share sheet could hand out a file iOS had already purged from Caches | existence check with an explanation and a re-offer |
+| settings | 显示思考过程: on by default, off hides the reasoning disclosure everywhere | new toggle in 通知与外观 |
+| store | an unreadable host list decoded to `[]` and was then persisted over the real one | the raw blob is left untouched and the failure is recorded |
+| store | `revoke` left `activeHost` pointing at the now-unpaired host | repaired like `remove` |
+| UI | `DshBadge(filled:)` was white on `systemOrange` (~2:1) | dark text on the same fill (~8:1) |
+| UI | attachment remove/add controls were 28 pt and 36 pt | 44 pt |
+| UI | the diagnostics report was rebuilt (four regex passes over 400 lines) several times per Settings body | memoised on the inputs that change it |
+
+Local verification: `swiftc -parse` over all sources, the off-device Core
+type-check, and the four suites that can run on Linux (`Transcript` 6,
+`EventsStream` 5, `MuxFrame` 6, `Envelope` 11 — all pass).
+
+Still open from the two audits, deliberately, with the reason:
+
+- **Keychain reads on the render path.** `HostStore.status(for:)` loads the
+  credential from the Keychain, and the host list calls it twice per row per
+  render while a chat streams. It wants an in-memory credential cache; it is a
+  jank source, not a freeze, and it touches the auth path, so it gets its own
+  round.
+- **`chatModels` is never evicted** (one model, with its whole log, per session
+  opened) and **`MuxSocket.sendChain` is not reset on reconnect**.
+- **The update checksum gate is skipped when no digest was published** — the
+  banner only warns when *both* sources are missing. The `.ready` state should
+  carry a `verified` flag.
+- Four settings RPCs share one `do/catch`; one missing endpoint empties the whole
+  model section. Swipe actions can overflow a narrow row. Id-less questions from
+  the Host share one selection state.
