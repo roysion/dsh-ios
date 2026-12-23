@@ -44,7 +44,7 @@ struct SessionRowView: View {
                 Text(title)
                     .font(DshFont.body)
                     .foregroundColor(DshColor.text)
-                    .lineLimit(2)
+                    .lineLimit(3)
                     .multilineTextAlignment(.leading)
 
                 HStack(spacing: DshSpacing.xs) {

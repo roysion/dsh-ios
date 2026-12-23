@@ -653,15 +653,32 @@ struct SettingsView: View {
         await store.refreshHealth(host)
         health = store.health(for: host)
 
-        // Read sequentially: these are four tiny calls on one connection, and a
-        // single failure is reported once instead of racing four of them.
+        // Read sequentially, but each call fails on its own: one endpoint a Host
+        // does not expose used to abort the other three and report the whole screen
+        // as broken, leaving an empty model list that looked like "no models".
+        var failures: [String] = []
         do {
             catalog = try await store.modelCatalog(host: host)
+        } catch {
+            failures.append("模型目录：\(DshError.normalize(error).userMessage)")
+        }
+        do {
             providers = try await store.providers(host: host)
+        } catch {
+            failures.append("渠道：\(DshError.normalize(error).userMessage)")
+        }
+        do {
             configurableProviders = try await store.configurableProviders(host: host)
+        } catch {
+            failures.append("可配置渠道：\(DshError.normalize(error).userMessage)")
+        }
+        do {
             settingsDescription = try await store.settingsDescription(host: host)
         } catch {
-            loadFailure = DshError.normalize(error)
+            failures.append("设置说明：\(DshError.normalize(error).userMessage)")
+        }
+        if !failures.isEmpty {
+            loadFailure = DshError(code: "settings/partial", message: failures.joined(separator: "；"))
         }
 
         isLoading = false

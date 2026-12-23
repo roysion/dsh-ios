@@ -700,7 +700,9 @@ public final class EventsStream: @unchecked Sendable {
                 raw: request)
             deliver(.approval(approval), eventId: eventId)
         case "user-questions/request":
-            let questions = (request.array("questions") ?? []).map(EventsStream.parseQuestion)
+            let questions = (request.array("questions") ?? []).enumerated().map { index, value in
+                EventsStream.parseQuestion(value, index: index)
+            }
             let wait = request.object("wait") ?? [:]
             let questionRequest = QuestionRequest(
                 eventId: eventId,
@@ -798,7 +800,10 @@ public final class EventsStream: @unchecked Sendable {
 
     // MARK: Parsing helpers
 
-    private static func parseQuestion(_ value: JSONValue) -> QuestionRequest.Question {
+    /// `index` only names a question the Host left without an `id`: two id-less
+    /// questions shared one selection state in the card, and the answer could not
+    /// be routed back at all.
+    private static func parseQuestion(_ value: JSONValue, index: Int) -> QuestionRequest.Question {
         let options = (value.array("options") ?? []).map { option in
             QuestionRequest.Option(
                 label: option.string("label") ?? "",
@@ -806,8 +811,9 @@ public final class EventsStream: @unchecked Sendable {
         }
         let intent = value.object("intent") ?? [:]
         let isPlanReview = intent["kind"]?.stringValue == "plan-review"
+        let identifier = value.string("id") ?? ""
         return QuestionRequest.Question(
-            id: value.string("id") ?? "",
+            id: identifier.isEmpty ? "q\(index)" : identifier,
             question: value.string("question") ?? "",
             detail: value.string("detail"),
             header: value.string("header"),

@@ -243,10 +243,57 @@ struct ChatView: View {
                 emptyConversation
             }
         } else {
-            ForEach(model.items) { item in
-                row(for: item)
+            ForEach(transcriptEntries) { entry in
+                switch entry {
+                case .item(let item):
+                    row(for: item)
+                case .tools(let items):
+                    ChatToolGroupRow(items: items)
+                }
             }
         }
+    }
+
+    /// One line of the transcript.
+    ///
+    /// A run of consecutive tool calls is folded into **one** row: an agent turn
+    /// that runs a dozen bash commands is one step of work, not a dozen separate
+    /// messages to scroll past. A single call stays an ordinary row, so nothing
+    /// changes for the common case.
+    private enum TranscriptEntry: Identifiable {
+        case item(ChatItem)
+        case tools([ChatItem])
+
+        var id: String {
+            switch self {
+            case .item(let item):
+                return item.id
+            // Keyed by the first call so the row (and its expanded state) survives
+            // the group growing while the turn streams.
+            case .tools(let items):
+                return "tools:" + (items.first?.id ?? "-")
+            }
+        }
+    }
+
+    private var transcriptEntries: [TranscriptEntry] {
+        var entries: [TranscriptEntry] = []
+        var pending: [ChatItem] = []
+        func flush() {
+            guard !pending.isEmpty else { return }
+            entries.append(pending.count == 1 ? .item(pending[0]) : .tools(pending))
+            pending.removeAll(keepingCapacity: true)
+        }
+        for item in model.items {
+            if item.role == .tool {
+                pending.append(item)
+            } else {
+                flush()
+                entries.append(.item(item))
+            }
+        }
+        flush()
+        return entries
     }
 
     private var loadingRows: some View {
@@ -1100,8 +1147,133 @@ private struct ChatAssistantMessage: View {
 }
 
 /// One tool call, folded into a single line until tapped.
+/// A run of consecutive tool calls, folded into one row.
+///
+/// Collapsed it is a single line — how many calls, which tools, how they ended.
+/// Tapping it opens every call with its command and output, because "a dozen bash
+/// commands" is one step of the agent's work, not a dozen messages to scroll past.
+private struct ChatToolGroupRow: View {
+    let items: [ChatItem]
+
+    @State private var expanded = false
+
+    private var busyCount: Int {
+        items.filter { item in
+            guard let status = item.toolStatus else { return true }
+            switch status {
+            case .streaming, .running, .awaitingApproval: return true
+            case .succeeded, .failed, .denied, .cancelled: return false
+            }
+        }.count
+    }
+
+    private var failedCount: Int { items.filter { $0.toolStatus == .failed }.count }
+    private var awaitingCount: Int { items.filter { $0.toolStatus == .awaitingApproval }.count }
+
+    /// "bash ×4 · read ×2" — tool names in first-seen order.
+    private var toolSummary: String {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for item in items {
+            let name = item.toolName.flatMap { $0.isEmpty ? nil : $0 } ?? "工具"
+            if counts[name] == nil { order.append(name) }
+            counts[name, default: 0] += 1
+        }
+        return order
+            .map { name in counts[name] == 1 ? name : "\(name) ×\(counts[name] ?? 1)" }
+            .joined(separator: " · ")
+    }
+
+    private var statusLabel: String {
+        if awaitingCount > 0 { return "等待批准" }
+        if busyCount > 0 { return "运行中" }
+        if failedCount > 0 { return "\(failedCount) 个失败" }
+        return "完成"
+    }
+
+    private var statusTone: Color {
+        if awaitingCount > 0 { return DshColor.warning }
+        if busyCount > 0 { return DshColor.busy }
+        if failedCount > 0 { return DshColor.danger }
+        return DshColor.success
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.s) {
+            Button {
+                withAnimation(.easeOut(duration: DshMotion.quick)) {
+                    expanded.toggle()
+                }
+            } label: {
+                header
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(items.count) 个工具调用，\(toolSummary)，\(statusLabel)")
+            .accessibilityHint(expanded ? "收起" : "展开每一次调用")
+
+            if expanded {
+                VStack(alignment: .leading, spacing: DshSpacing.xs) {
+                    ForEach(items) { item in
+                        ChatToolRow(item: item, startsExpanded: true)
+                    }
+                }
+            }
+        }
+        .padding(DshSpacing.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DshColor.card)
+        .clipShape(RoundedRectangle(cornerRadius: DshRadius.m, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DshRadius.m, style: .continuous)
+                .strokeBorder(DshColor.hairline, lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: DshSpacing.s) {
+            statusIcon
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(items.count) 个工具调用")
+                    .font(DshFont.monoCallout)
+                    .foregroundColor(DshColor.text)
+                Text(toolSummary)
+                    .font(DshFont.caption)
+                    .foregroundColor(DshColor.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+            Text(statusLabel)
+                .font(DshFont.caption2)
+                .foregroundColor(statusTone)
+            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                .font(DshFont.caption2)
+                .foregroundColor(DshColor.textTertiary)
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var statusIcon: some View {
+        if busyCount > 0 {
+            ProgressView().scaleEffect(0.7)
+        } else if failedCount > 0 {
+            Image(systemName: "xmark.octagon.fill")
+                .font(DshFont.caption)
+                .foregroundColor(DshColor.danger)
+        } else {
+            Image(systemName: "checkmark.circle.fill")
+                .font(DshFont.caption)
+                .foregroundColor(DshColor.success)
+        }
+    }
+}
+
 private struct ChatToolRow: View {
     let item: ChatItem
+    /// Used inside an opened group: the user already asked for the details.
+    var startsExpanded = false
 
     @State private var expanded = false
 
@@ -1122,6 +1294,9 @@ private struct ChatToolRow: View {
             if expanded {
                 details
             }
+        }
+        .onAppear {
+            if startsExpanded, !expanded { expanded = true }
         }
         .padding(DshSpacing.m)
         .frame(maxWidth: .infinity, alignment: .leading)

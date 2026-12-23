@@ -467,6 +467,8 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var lastChecked: Date?
     /// The version the user chose to skip (`1.2.3`). Persisted.
     @Published private(set) var skippedVersion: String?
+    /// Set by `verifyDownloadedAsset`; the ready card reads it.
+    @Published private(set) var lastVerification: Verification = .unverified
     /// The newest release the feed reported, even when it is newer than the
     /// running build but skipped. `nil` when the feed has nothing newer.
     @Published private(set) var latestRelease: UpdateRelease?
@@ -787,6 +789,11 @@ final class UpdateChecker: ObservableObject {
     /// the file.
     func verifyDownloadedAsset(at fileURL: URL, release: UpdateRelease) async throws {
         guard let expected = try await expectedDigest(for: release) else {
+            // A release can publish a `SHA256SUMS` that does not name this asset, or
+            // a digest GitHub cannot parse. That used to look exactly like a
+            // verified download, so the card offered an unverified file to a signing
+            // tool. Record it as unverified instead of guessing.
+            lastVerification = .unverified
             DiagnosticsLog.shared.record("updates", "no checksum published for \(release.assetName)")
             return
         }
@@ -795,7 +802,16 @@ final class UpdateChecker: ObservableObject {
             DiagnosticsLog.shared.record("updates", "checksum mismatch for \(release.assetName)")
             throw UpdateError.checksumMismatch(expected: expected, actual: actual)
         }
+        lastVerification = .matched(actual)
         DiagnosticsLog.shared.record("updates", "checksum ok for \(release.assetName)")
+    }
+
+    /// What the last download was actually checked against.
+    enum Verification: Equatable, Sendable {
+        /// Nothing was compared (no published checksum).
+        case unverified
+        /// The file matched this digest.
+        case matched(String)
     }
 
     static func normalizeDigest(_ raw: String) -> String? {

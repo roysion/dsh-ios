@@ -87,7 +87,11 @@ struct HostRowView: View {
                     Text(host.displayName)
                         .font(DshFont.bodyEmphasized)
                         .foregroundColor(DshColor.text)
-                        .lineLimit(1)
+                        // At accessibility text sizes one line leaves a few glyphs,
+                        // and the origin below is truncated in the middle, so two
+                        // hosts on one LAN become indistinguishable.
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                     if status.keyChanged {
                         DshBadge(text: "身份已变化", tone: DshColor.danger, filled: true)
                     }

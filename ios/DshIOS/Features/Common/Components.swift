@@ -649,7 +649,8 @@ struct SwipeActionsRow<Content: View>: View {
     @State private var offset: CGFloat = 0
     @State private var isOpen = false
 
-    private let buttonWidth: CGFloat = 84
+    /// Narrow enough that four actions still fit a 320 pt row (4 × 72 = 288).
+    private let buttonWidth: CGFloat = 72
 
     private var totalWidth: CGFloat {
         buttonWidth * CGFloat(actions.count)

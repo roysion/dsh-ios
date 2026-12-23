@@ -112,6 +112,8 @@ final class UpdateCoordinator: ObservableObject {
     /// The URL of the verified download, when there is one.
     var readyURL: URL? { checker.readyURL }
 
+    var verification: UpdateChecker.Verification { checker.lastVerification }
+
     var bannerKind: BannerKind {
         switch checker.phase {
         case .available:

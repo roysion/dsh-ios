@@ -766,9 +766,7 @@ struct UpdateFlowModifier: ViewModifier {
             UpdateReadyBanner(
                 url: url,
                 versionText: coordinator.release?.versionText,
-                checksumMissing: coordinator.release.map {
-                    $0.checksums == nil && $0.ipa.digest == nil
-                } ?? false,
+                checksumMissing: coordinator.verification == .unverified,
                 onShare: { coordinator.share() },
                 onDismiss: { coordinator.dismiss() }
             )
