@@ -1378,6 +1378,9 @@ public final class HostChatModel: ObservableObject, ChatModel {
 @MainActor
 public final class HostStore: ObservableObject {
     public static let hostsDefaultsKey = "dev.dshios.hosts"
+    /// How many chat models are kept warm. A working set, not a product limit:
+    /// each one holds a transcript, and nothing else here caps conversations.
+    public static let maxCachedChats = 6
     public static let activeHostDefaultsKey = "dev.dshios.activeHost"
     private static let chatKeySeparator = "\u{1}"
 
@@ -1394,9 +1397,14 @@ public final class HostStore: ObservableObject {
     private let defaults: UserDefaults
     /// Set when the persisted host list failed to decode (see `loadPersistedHosts`).
     private var hostsUnreadable = false
+    /// Per-origin credential cache; see `credential(for:)`.
+    private var credentialCache: [String: HostCredential] = [:]
+    private var credentialCacheMisses: Set<String> = []
     private let probe: HostProbe
     private var sessionsByHost: [String: HostSession] = [:]
     private var chatModels: [String: HostChatModel] = [:]
+    /// Eviction order for `chatModels`: oldest first, touched on use.
+    private var chatModelOrder: [String] = []
     private var healthByHost: [String: HostHealth] = [:]
     private var lastSeenByHost: [String: Date] = [:]
     private var sessionSubscriptions: [String: AnyCancellable] = [:]
@@ -1527,6 +1535,7 @@ public final class HostStore: ObservableObject {
                 // The row still goes away; a stale Keychain item is harmless.
             }
         }
+        invalidateCredentialCache()
         hosts.removeAll { $0.id == host.id }
         healthByHost.removeValue(forKey: host.id)
         lastSeenByHost.removeValue(forKey: host.id)
@@ -1560,6 +1569,7 @@ public final class HostStore: ObservableObject {
         // A chat opened before the revoke still holds the old `HostSession`, and
         // that object's credential is gone: drop the models so the screen rebuilds.
         dropChatModels(for: host)
+        invalidateCredentialCache()
         if let index = hosts.firstIndex(where: { $0.id == host.id }) {
             hosts[index] = HostRef(kind: .manual, id: hosts[index].id, name: hosts[index].name)
             if activeHost?.id == host.id {
@@ -1632,6 +1642,7 @@ public final class HostStore: ObservableObject {
             sessionsByHost.removeValue(forKey: host.id)
             sessionSubscriptions.removeValue(forKey: host.id)
             dropChatModels(for: host)
+            invalidateCredentialCache()
             await refreshHealth(host)
             activeHost = hosts.first { $0.id == host.id } ?? host
             persist()
@@ -1693,22 +1704,60 @@ public final class HostStore: ObservableObject {
     private func dropChatModels(for host: HostRef) {
         let prefix = host.id + HostStore.chatKeySeparator
         chatModels = chatModels.filter { !$0.key.hasPrefix(prefix) }
+        chatModelOrder.removeAll { $0.hasPrefix(prefix) }
     }
 
     /// The transcript model for one session (created once, then reused).
     public func chatModel(host: HostRef, sessionId: String) -> HostChatModel {
         let key = host.id + HostStore.chatKeySeparator + sessionId
-        if let existing = chatModels[key] { return existing }
+        if let existing = chatModels[key] {
+            noteChatUse(key)
+            return existing
+        }
+        // Every conversation ever opened used to keep its whole transcript alive for
+        // the life of the process. Keep a small working set; a screen that needs an
+        // evicted model simply asks for it again.
+        while chatModels.count >= HostStore.maxCachedChats, let oldest = chatModelOrder.first {
+            chatModelOrder.removeFirst()
+            chatModels.removeValue(forKey: oldest)
+        }
         let model = HostChatModel(host: host, sessionId: sessionId, session: session(for: host))
         chatModels[key] = model
+        chatModelOrder.append(key)
         return model
+    }
+
+    /// Moves `key` to the young end of the eviction order (recency, not age).
+    private func noteChatUse(_ key: String) {
+        if let index = chatModelOrder.firstIndex(of: key) {
+            chatModelOrder.remove(at: index)
+        }
+        chatModelOrder.append(key)
     }
 
     // MARK: Identity / settings surface
 
     public func credential(for host: HostRef) -> HostCredential? {
         guard let url = URL(string: host.id) else { return nil }
-        return (try? credentials.load(origin: url)) ?? nil
+        let key = OriginKey.normalized(url)
+        if let hit = credentialCache[key] { return hit }
+        if credentialCacheMisses.contains(key) { return nil }
+        // `status(for:)` runs on the render path (twice per host row per pass) and
+        // a Keychain read is synchronous IPC. The credential only changes on
+        // pair / renew / revoke / delete, and those invalidate this cache.
+        let loaded = (try? credentials.load(origin: url)) ?? nil
+        if let loaded {
+            credentialCache[key] = loaded
+        } else {
+            credentialCacheMisses.insert(key)
+        }
+        return loaded
+    }
+
+    /// Forgets cached credentials so the next read goes back to the Keychain.
+    private func invalidateCredentialCache() {
+        credentialCache.removeAll(keepingCapacity: true)
+        credentialCacheMisses.removeAll(keepingCapacity: true)
     }
 
     public func origin(for host: HostRef) -> URL? {

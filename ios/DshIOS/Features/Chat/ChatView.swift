@@ -138,10 +138,10 @@ struct ChatView: View {
             isSubmitting = false
             model.abortStuckSend()
         }
-        .onChange(of: composerFocused) { focused in
-            // The keyboard covers the tail; re-stick so the newest line stays visible.
-            if focused { requestPin() }
-        }
+        // Tapping the composer used to force a scroll to the tail while the
+        // keyboard was animating in. The `LazyVStack` had not re-realised its rows
+        // at that point, so the transcript could come back blank. The composer
+        // moves with the keyboard on its own; the scroll position is the user's.
         .sheet(isPresented: $showsModelPicker) {
             ChatModelPicker(
                 catalog: model.catalog,
@@ -1142,12 +1142,16 @@ private struct ChatToolRow: View {
                     .font(DshFont.monoCallout)
                     .foregroundColor(DshColor.text)
                     .lineLimit(1)
-                if let preview = argumentPreview {
+                // A bash call's command is part of its detail, not its summary: it
+                // made a collapsed row tall and showed the whole command line
+                // before the user asked for anything.
+                if expanded, let preview = argumentPreview {
                     Text(preview)
                         .font(DshFont.caption)
                         .foregroundColor(DshColor.textSecondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)

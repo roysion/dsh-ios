@@ -256,3 +256,23 @@ answers, TTL-0 goodbye, publisher-CLI delegation), the network routes including
 a real listener rebind and a failed-rebind restore, `settings.json` persistence
 and corruption handling, and the client module's slot registration and
 dictionary parity with `locale/*.json`.
+
+## 升级
+
+DSH 本身**不会自动更新已安装的 bundle**：启动 profile、升级 DSH、后台检查，都不会重新解析已安装的版本，profile 里的 pnpm lockfile 才是当前版本。所以「有新版本」一定是一次显式操作：
+
+| 当初的安装方式 | 升级方式 |
+|---|---|
+| npm 包名（`dsh-ios-access@^0.2.0`） | Web 界面 → Plugins → 本 bundle → **Versions → Update**，或 `dsh plugin --profile web update dsh-ios-access` |
+| 固定 commit（`git+…#<sha>&path:/plugin`） | 用新 commit 的 spec 再装一次 |
+| 本地目录（`link:`） | 在 checkout 里 `git pull`，然后重启 profile |
+| tarball（`…/releases/download/plugin-v0.2.0/dsh-ios-access-0.2.0.tgz`） | 装新版本的 tarball |
+
+命令行安装或升级之后要**重启该 profile**（从 Web 界面的 Plugins 页安装则立即生效）。装完确认：
+
+```sh
+dsh plugin --profile web why dsh-ios-access
+curl -s http://127.0.0.1:3445/ios/health     # {"ok":true,…,"version":"0.2.0"}
+```
+
+`engines.dsh: ^0.3.0-rc.2` 会在安装前校验；主机上的 DSH 版本不匹配时安装会被直接拒绝，而不是装上一个跑不起来的包。iOS 客户端的升级走另一条路：App 内「检查更新」从 GitHub Release 取未签名 IPA，见仓库的 `docs/INSTALL.md`。

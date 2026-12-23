@@ -145,6 +145,9 @@ struct HostListView: View {
     @State private var deletingHost: HostRef?
     @State private var keyChangeHost: HostRef?
     @State private var actionErrorMessage: String?
+    @State private var showsGeneralSettings = false
+    @State private var isCheckingUpdates = false
+    @State private var updateCheckMessage: String?
 
     var body: some View {
         content
@@ -155,9 +158,44 @@ struct HostListView: View {
                 await store.refreshAll()
             }
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    HStack(spacing: DshSpacing.xs) {
+                        Button {
+                            showsGeneralSettings = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
+                        }
+                        .accessibilityLabel("设置")
+                        .accessibilityHint("外观、思考过程、诊断与更新")
+
+                        // The version sits next to the gear and is itself the
+                        // update button: tapping it asks GitHub for a newer release.
+                        Button {
+                            checkForUpdates()
+                        } label: {
+                            if isCheckingUpdates {
+                                ProgressView().scaleEffect(0.7)
+                            } else {
+                                Text("v\(RunningVersion.current.short)")
+                                    .font(DshFont.monoCaption2)
+                                    .foregroundColor(DshColor.textSecondary)
+                            }
+                        }
+                        .accessibilityLabel("当前版本 \(RunningVersion.current.displayText)，点按检查更新")
+                        .alert("更新检查", isPresented: updateCheckBinding) {
+                            Button("好", role: .cancel) { updateCheckMessage = nil }
+                        } message: {
+                            Text(updateCheckMessage ?? "")
+                        }
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     addMenu
                 }
+            }
+            .sheet(isPresented: $showsGeneralSettings) {
+                GeneralSettingsView()
             }
             .alert("重命名主机", isPresented: renamingBinding) {
                 TextField("主机名称", text: $renameText)
@@ -188,6 +226,37 @@ struct HostListView: View {
             } message: {
                 Text(actionErrorMessage ?? "")
             }
+    }
+
+    private var updateCheckBinding: Binding<Bool> {
+        Binding(
+            get: { updateCheckMessage != nil },
+            set: { presented in if !presented { updateCheckMessage = nil } }
+        )
+    }
+
+    /// The version label is the update button: one request, and the answer in words.
+    private func checkForUpdates() {
+        guard !isCheckingUpdates else { return }
+        isCheckingUpdates = true
+        updateCheckMessage = nil
+        Task {
+            let coordinator = UpdateCoordinator.shared
+            await coordinator.checkNow()
+            switch coordinator.bannerKind {
+            case .available, .downloading, .ready:
+                if let release = coordinator.release {
+                    updateCheckMessage = "发现新版本 \(release.versionText)，更新卡片已显示在屏幕上方。"
+                } else {
+                    updateCheckMessage = "发现新版本，更新卡片已显示在屏幕上方。"
+                }
+            case .failed:
+                updateCheckMessage = coordinator.failureMessage ?? "检查更新失败，请稍后再试。"
+            case .hidden:
+                updateCheckMessage = "已是最新版本 \(RunningVersion.current.displayText)。"
+            }
+            isCheckingUpdates = false
+        }
     }
 
     // MARK: Content
