@@ -406,3 +406,18 @@ carry a `verified` flag); four settings RPCs share one `do/catch`; swipe actions
 can overflow a narrow row; a Host question without an `id` shares one selection
 state; long host names and session titles still truncate at accessibility text
 sizes.
+
+## Phase 11 — Field report 6: one row per run of tool calls
+
+| Report | What was actually wrong | Fix |
+|---|---|---|
+| "bash 阶段的多条缩成一条，不是只收缩 bash 内容" | Phase 10 collapsed each call, but a turn that runs twelve bash commands still produced twelve cards — one step of work spread over a dozen rows | consecutive `.tool` items are folded into **one** `ChatToolGroupRow`: a single line saying "12 个工具调用 · bash ×10 · read ×2 · 完成"; tapping it opens every call, each with its command and output (a single call still renders as an ordinary row) |
+| "全量查修 bug，优化使用体验" | the remaining items from the Phase 9/10 audits | below |
+
+| Area | Defect | Fix |
+|---|---|---|
+| update | a `SHA256SUMS` that exists but does not name this asset (or a digest GitHub cannot parse) looked exactly like a verified download, so the ready card offered an unverified file to a signing tool | `UpdateChecker.Verification` records what was actually compared; the ready card warns whenever nothing was |
+| settings | four RPCs shared one `do/catch`, so one endpoint a Host does not expose emptied the whole model section and reported the entire screen as broken | each call fails on its own and the failure names that surface |
+| session list | four swipe actions × 84 pt overflow a 320 pt row, putting 删除 partially outside the clip | 72 pt each (4 × 72 = 288) |
+| questions | two id-less questions shared one selection state in the card, and the answer could not be routed back | an id-less question gets a stable synthetic `q<index>` |
+| Dynamic Type | host names truncated to a few glyphs while the origin was truncated in the middle, so two hosts on one LAN looked identical | two lines for the name, three for a session title |
