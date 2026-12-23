@@ -235,6 +235,7 @@ Older tags are recorded in Phase 4; these are the last two.
 | `v0.1.6` | 17 | 2,004,928 B | `ec35fca9…8ee3` | **76 simulator tests, 0 failures** on `830e3fd` (run `51230151328`, first attempt) *and* the IPA built + packaged by tag run `51230266501` on the same commit; the downloaded IPA re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, plist re-read: 0.1.6, display name **DSH-IOS**, `NSAllowsLocalNetworking`, both `AppIcon*.png` present. The four Linux-runnable suites (`Transcript` 6, `EventsStream` 5, `MuxFrame` 6, `Envelope` 11) also pass locally |
 | `v0.1.7` | 18 | 2,049,648 B | `07f9fd06…9fa4` | **76 simulator tests, 0 failures** on `f4143fc` (run `51237314713`, first attempt) and the IPA built + packaged by tag run `51237458649` on the same commit; the downloaded IPA re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, plist re-read: 0.1.7, display name **DSH-IOS** |
 | `v0.1.8` | 19 | 2,066,802 B | `bb5893d5…1ac6` | **76 simulator tests, 0 failures** on `ecfef42` (run `51256197548`, first attempt) and the IPA built + packaged by tag run `51256310304` on the same commit; the downloaded IPA re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, plist re-read: 0.1.8, **DSH-IOS**, min iOS 16.0 |
+| `v0.1.9` | 21 | 2,100,202 B | `5f416115…630b8` | **76 simulator tests, 0 failures** on `ff257849` (run `51374170634`, `Executed 76 tests, with 0 failures`, `** TEST SUCCEEDED **`) and the IPA built + packaged by tag run `51376605226` on the same commit — every step green including the Info.plist contract and the "no `_CodeSignature`" assertions. The downloaded IPA was re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, and its plist re-read: 0.1.9, **DSH-IOS**, `dev.dshios.client`, min iOS 16.0, `NSAppTransportSecurity:NSAllowsLocalNetworking=true` (so a plaintext LAN host still connects), `NSBonjourServices: _dships._tcp`, both `AppIcon*.png` present, and no `_CodeSignature` (unsigned, as the workflow requires) |
 
 `v0.1.4` took a detour worth recording, because it changes what a red build
 means. Its tag-triggered run never reached a runner: `The job was not acquired
@@ -451,16 +452,19 @@ Verification: the Linux type-check harness compiles `Core/` plus the update and
 diagnostics code, and all **76 tests pass, 0 failures** after these changes —
 `TranscriptTests` now asserts the new contract (a streamed draft leaves `items`
 empty and lives in `stream`, and the durable message clears it). Every touched
-SwiftUI file was parse-checked with `swiftc -parse`; the tree is committed to
-`main` as `8aa655e1` and `c3747c83`. The real compile of the app target
-(`ios-tests.yml`) could not run: six attempts — four `ios-tests.yml` dispatches
-and two `ios-ipa.yml` dispatches — all failed at `startup_failure` before
-reaching any step (no jobs, no logs at all). That is the "job was not acquired
-by Runner of type hosted" condition recorded in Phase 4: a runner acquisition
-failure, not a code failure. **So the SwiftUI surface of this phase is
-type-checked by `swiftc -parse` only and has never been compiled for iOS**;
-that gate must go green before `v0.1.9` is tagged, and this phase deliberately
-did not tag.
+SwiftUI file was also parse-checked with `swiftc -parse`, and every design token
+and Core member those files reference was resolved by a script against the
+declarations. The real compile of the app target (`ios-tests.yml`) then went
+green — **run `51374170634`: `Executed 76 tests, with 0 failures`, `** TEST
+SUCCEEDED **`** — which is the gate that had never run for this phase.
+
+The gate was blocked for ~9 hours by GitHub, not by this code: 18 runs between
+13:36 and 21:39 UTC ended in `startup_failure` with no jobs and no logs, i.e.
+the "job was not acquired by Runner of type hosted" condition recorded in Phase
+4. Two unrelated account problems had to be cleared first — a profile with no
+verified email (which made the Git data API refuse every blob upload) and an
+exhausted Actions quota. `push_api.py` gained a contents-API fallback for the
+first, and `tools/push_api.py` now names the committer explicitly.
 
 Deliberately still open:
 
