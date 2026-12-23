@@ -94,6 +94,14 @@ struct ChatView: View {
     @State private var loadFailure: DshError?
     @State private var attachmentFailure: String?
     @State private var isAtBottom = true
+    /// Whether the *reader* left the tail.
+    ///
+    /// Geometry alone cannot say so: while a reply streams, every chunk pushes the
+    /// bottom anchor further away and the anchor is then past the slop exactly as
+    /// it would be after a scroll-up. Treating that as "the user scrolled away"
+    /// stopped a fast reply from following the tail at all, so a drag is what sets
+    /// this — and only reaching the bottom again clears it.
+    @State private var userScrolledUp = false
     @State private var isSubmitting = false
     @State private var didLoad = false
     @State private var didApplyDefaultSelection = false
@@ -203,6 +211,15 @@ struct ChatView: View {
                 }
                 .coordinateSpace(name: ChatScroll.space)
                 .scrollDismissesKeyboard(.interactively)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 20)
+                        .onChanged { _ in
+                            // Only the reader's own drag means "stop following".
+                            // Minimum distance keeps a tap or a keyboard flick from
+                            // disabling it.
+                            userScrolledUp = true
+                        }
+                )
                 .onPreferenceChange(TranscriptBottomEdge.self) { maxY in
                     updateTailState(maxY: maxY, viewportHeight: viewport.size.height)
                     // `.onAppear`'s scroll runs before the `LazyVStack` has laid
@@ -439,6 +456,10 @@ struct ChatView: View {
     private func jumpToLatestButton(proxy: ScrollViewProxy) -> some View {
         if !isAtBottom {
             Button {
+                // Also resume following: tapping this is a deliberate "catch me
+                // up" — without the flag the next chunk would leave me where I
+                // was again.
+                requestPin()
                 scrollToBottom(proxy: proxy, animated: true)
             } label: {
                 Image(systemName: "arrow.down.circle.fill")
@@ -796,12 +817,17 @@ struct ChatView: View {
         if atBottom != isAtBottom {
             // Not animated: this fires during layout.
             isAtBottom = atBottom
+            if atBottom {
+                // The reader is back at the tail: following resumes without them
+                // having to tap anything.
+                userScrolledUp = false
+            }
         }
     }
 
     /// Follows the tail, but only while the user is already there.
     private func followTail(proxy: ScrollViewProxy, animated: Bool = true) {
-        guard isAtBottom else { return }
+        guard isAtBottom || !userScrolledUp else { return }
         if !animated {
             let now = Date().timeIntervalSinceReferenceDate
             guard now - lastTailFollow >= ChatScroll.followInterval else { return }
@@ -819,6 +845,7 @@ struct ChatView: View {
     /// next change (used when this view, not the reader, has to move).
     private func requestPin() {
         isAtBottom = true
+        userScrolledUp = false
         scrollRequests += 1
     }
 
