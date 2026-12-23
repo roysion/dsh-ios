@@ -168,9 +168,13 @@ final class TranscriptTests: XCTestCase {
 
         XCTAssertTrue(model.isStreaming)
         XCTAssertEqual(model.streamingText, "Hello")
-        XCTAssertEqual(model.items.count, 1)
-        XCTAssertEqual(model.items.first?.id, "draft:attempt-1")
-        XCTAssertTrue(model.items.first?.streaming ?? false)
+        // The live attempt is *not* a transcript row any more: it has its own
+        // observable so a streamed chunk cannot invalidate the whole screen.
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertEqual(model.stream.text, "Hello")
+        XCTAssertTrue(model.stream.active)
+        XCTAssertTrue(model.stream.streaming)
+        XCTAssertEqual(model.stream.attemptId, "attempt-1")
 
         // The durable message commits the same text; the draft row goes away.
         // The turn itself is still open — only `turn/end` closes it — so
@@ -181,6 +185,8 @@ final class TranscriptTests: XCTestCase {
         XCTAssertEqual(model.items.first?.id, "a1")
         XCTAssertEqual(model.items.first?.text, "Hello")
         XCTAssertFalse(model.items.first?.streaming ?? true)
+        XCTAssertFalse(model.stream.active)
+        XCTAssertEqual(model.stream.text, "")
     }
 
     func testPendingApprovalsAndQuestionsDedupeByEventId() {

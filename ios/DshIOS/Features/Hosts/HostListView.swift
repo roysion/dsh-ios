@@ -187,11 +187,9 @@ struct HostListView: View {
                             }
                         }
                         .accessibilityLabel("当前版本 \(RunningVersion.current.displayText)，点按检查更新")
-                        .alert("更新检查", isPresented: updateCheckBinding) {
-                            Button("好", role: .cancel) { updateCheckMessage = nil }
-                        } message: {
-                            Text(updateCheckMessage ?? "")
-                        }
+                        // No `.alert` here: a toolbar lives in its own render
+                        // layer, so an alert attached to a ToolbarItem button
+                        // silently fails to present on several iOS versions.
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -230,6 +228,13 @@ struct HostListView: View {
             } message: {
                 Text(actionErrorMessage ?? "")
             }
+            // Attached at the body top level (not inside the toolbar) so the
+            // alert reliably presents above the whole navigation stack.
+            .alert("更新检查", isPresented: updateCheckBinding) {
+                Button("好", role: .cancel) { updateCheckMessage = nil }
+            } message: {
+                Text(updateCheckMessage ?? "")
+            }
     }
 
     private var updateCheckBinding: Binding<Bool> {
@@ -245,6 +250,9 @@ struct HostListView: View {
         isCheckingUpdates = true
         updateCheckMessage = nil
         Task {
+            // Reset the flag on every exit path (return, throw, cancellation);
+            // otherwise the button would stay disabled forever if the Task died early.
+            defer { isCheckingUpdates = false }
             let coordinator = UpdateCoordinator.shared
             await coordinator.checkNow()
             switch coordinator.bannerKind {
@@ -259,7 +267,6 @@ struct HostListView: View {
             case .hidden:
                 updateCheckMessage = "已是最新版本 \(RunningVersion.current.displayText)。"
             }
-            isCheckingUpdates = false
         }
     }
 
@@ -346,7 +353,10 @@ struct HostListView: View {
                     .padding(.top, DshSpacing.xxl)
                 } else {
                     ForEach(filteredHosts, id: \.self) { host in
-                        hostRow(host)
+                        // Resolve the live status once per row/frame; the row
+                        // body previously called `store.status(for:)` twice.
+                        let status = store.status(for: host)
+                        hostRow(host, status: status)
                             .accessibilityElement(children: .contain)
                         Divider()
                             .overlay(DshColor.hairline)
@@ -358,7 +368,7 @@ struct HostListView: View {
         }
     }
 
-    private func hostRow(_ host: HostRef) -> some View {
+    private func hostRow(_ host: HostRef, status: HostStatus) -> some View {
         SwipeActionsRow(actions: [
             SwipeAction(title: "重命名", systemImage: "pencil", tint: DshColor.neutral) {
                 beginRename(host)
@@ -367,11 +377,11 @@ struct HostListView: View {
                 deletingHost = host
             }
         ]) {
-            HostRowView(host: host, status: store.status(for: host))
+            HostRowView(host: host, status: status)
                 .dshAccessibilityRow(
                     label: host.displayName,
                     hint: "打开会话列表",
-                    value: "\(store.status(for: host).accessibilityState)，\(host.id)"
+                    value: "\(status.accessibilityState)，\(host.id)"
                 )
                 .accessibilityAddTraits(.isButton)
                 .onTapGesture { open(host) }

@@ -66,6 +66,15 @@ public final class HostSession: ObservableObject, Identifiable {
     /// The single in-flight connection attempt, shared by every caller.
     private var connectTask: Task<Void, Error>?
     private var lossWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Counts losses the supervisor has not consumed yet.
+    ///
+    /// The supervisor used to be edge-triggered: it parked on a continuation and
+    /// `handleLoss` resumed whoever was parked. A loss that arrived while
+    /// `reconnectUntilReady()` was already running resumed nobody (nothing was
+    /// parked), so the wake-up was lost and the supervisor could park for good
+    /// with a dead socket — the transcript then never updated again, which is the
+    /// second half of the reported freeze. A level (counter) keeps the loss.
+    private var pendingLosses = 0
     private var eventObservation: Task<Void, Never>?
     private var workspacePump: Task<Void, Never>?
     private let transportAdapter: HostTransport
@@ -152,6 +161,7 @@ public final class HostSession: ObservableObject, Identifiable {
         workspacePump?.cancel()
         workspacePump = nil
         resumeLossWaiters()
+        pendingLosses = 0
         state = .idle
     }
 
@@ -189,6 +199,9 @@ public final class HostSession: ObservableObject, Identifiable {
         supervisor?.cancel()
         supervisor = nil
         resumeLossWaiters()
+        // A manual connect owns the next attempt; a loss counted against the old
+        // supervisor would make the fresh one reconnect immediately.
+        pendingLosses = 0
         state = .connecting
         lastError = nil
         do {
@@ -240,7 +253,12 @@ public final class HostSession: ObservableObject, Identifiable {
             while true {
                 guard let self else { return }
                 if Task.isCancelled { return }
-                await self.waitForLoss()
+                // Level-triggered: only park while there is nothing to do.
+                while self.pendingLosses == 0 {
+                    if Task.isCancelled { return }
+                    await self.waitForLoss()
+                }
+                self.pendingLosses = 0
                 if Task.isCancelled { return }
                 await self.reconnectUntilReady()
                 if Task.isCancelled { return }
@@ -335,6 +353,7 @@ public final class HostSession: ObservableObject, Identifiable {
         if state == .connected || state == .connecting {
             state = .reconnecting
         }
+        pendingLosses += 1
         resumeLossWaiters()
     }
 
@@ -352,6 +371,7 @@ public final class HostSession: ObservableObject, Identifiable {
         let stream = mux.openStream(method: SessionApi.workspaceFollow, args: [:])
         workspacePump = Task { [weak self] in
             var snapshot = WorkspaceSnapshot()
+            var applied = 0
             do {
                 for try await item in stream {
                     guard let self else { return }
@@ -359,6 +379,10 @@ public final class HostSession: ObservableObject, Identifiable {
                         self.workspace = snapshot
                     }
                     if Task.isCancelled { return }
+                    // A reconnect delivers the whole registry as a burst; without
+                    // a suspension point the main actor cannot draw until it ends.
+                    applied += 1
+                    if applied % 16 == 0 { await Task.yield() }
                 }
             } catch {
                 // A lost socket is the supervisor's business; the next `ready`
@@ -386,10 +410,22 @@ public final class HostSession: ObservableObject, Identifiable {
         guard eventObservation == nil else { return }
         let stream = eventsStream.events
         eventObservation = Task { [weak self] in
+            var applied = 0
             for await event in stream {
                 guard let self else { return }
                 self.apply(event)
                 if Task.isCancelled { return }
+                // A reconnect replays a buffered burst on `$events`. Consuming it
+                // without a suspension point starved the main actor, so the app
+                // could not draw until the burst ended.
+                applied += 1
+                if applied % 16 == 0 { await Task.yield() }
+            }
+            // Parked forever otherwise: a session whose bus has finished would
+            // come back up with nobody listening.
+            self?.eventObservation = nil
+            if applied > 0, self?.state != .idle {
+                self?.startObservingEvents()
             }
         }
     }

@@ -75,12 +75,29 @@ public struct WorkspaceView: Identifiable, Equatable, Sendable {
     /// @returns the date, or nil when it does not parse.
     static func parseInstant(_ text: String?) -> Date? {
         guard let text, !text.isEmpty else { return nil }
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFraction.date(from: text) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: text)
+        if let date = InstantFormats.withFraction.date(from: text) { return date }
+        return InstantFormats.plain.date(from: text)
+    }
+
+    /// Two reusable parsers, one per wire shape.
+    ///
+    /// Building an `ISO8601DateFormatter` is not free, and `workspace/follow`
+    /// delivers a whole registry per baseline: two per workspace per frame added
+    /// up to a visible hitch on a large host. `ISO8601DateFormatter` is not
+    /// thread-safe, and these are only ever touched from the main actor, which is
+    /// where every projection decode happens.
+    private enum InstantFormats {
+        static let withFraction: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+
+        static let plain: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter
+        }()
     }
 }
 

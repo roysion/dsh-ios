@@ -173,6 +173,15 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
     private var webSocket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var sendChain: Task<Void, Never>?
+    /// The socket ``sendChain`` belongs to.
+    ///
+    /// The write chain used to be process-wide. `Task.value` cannot be cancelled
+    /// and `URLSessionWebSocketTask.send` on a dead socket does not fail fast, so
+    /// after a reconnect the new socket's `open` frame queued behind a send that
+    /// would never return: `$events` never became ready, the 15 s ready deadline
+    /// fired, the supervisor reconnected, and the transcript stopped updating for
+    /// good. A chain from an older socket is dropped instead of awaited.
+    private var sendChainSocket: URLSessionWebSocketTask?
     private var sinks: [String: AsyncThrowingStream<JSONValue, Error>.Continuation] = [:]
     private var closed = false
 
@@ -347,18 +356,25 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         case .data(let data):
             handleText(String(decoding: data, as: UTF8.self))
         @unknown default:
-            protocolFailure("unsupported WebSocket message kind")
+            // Not fatal: the receive loop keeps going and the streams stay up.
+            logger?("mux: ignored an unsupported WebSocket message kind")
         }
     }
 
     private func handleText(_ text: String) {
         guard let json = try? JSONValue.decode(from: text) else {
-            protocolFailure("mux frame is not JSON")
+            // One unrecognised frame used to tear the whole socket down. A proxy
+            // in front of the Host can inject a plain-text notice, and a newer
+            // Host can add a frame kind this build does not know: that turned one
+            // unexpected message into an endless reconnect loop, during which the
+            // transcript never updated. A frame this client cannot use is dropped.
+            logger?("mux: dropped a non-JSON frame (\(text.count) chars)")
             return
         }
         frameLogger?(.inbound, json)
         guard let frame = MuxServerFrame(json: json) else {
-            protocolFailure("invalid Remote stream frame")
+            let streamId = json.objectValue?["streamId"]?.stringValue ?? "?"
+            logger?("mux: dropped an unrecognised frame for stream \(streamId)")
             return
         }
         deliver(frame)
@@ -424,30 +440,6 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         handler?(failure)
     }
 
-    /// A malformed frame invalidates the whole socket: the frame stream can no
-    /// longer be trusted, so every stream fails and the supervisor reconnects.
-    private func protocolFailure(_ reason: String) {
-        logger?("mux: protocol failure: \(reason)")
-        lock.lock()
-        let task = webSocket
-        webSocket = nil
-        receiveTask?.cancel()
-        receiveTask = nil
-        let pending = sinks
-        sinks = [:]
-        let handler = _onLoss
-        lock.unlock()
-        task?.cancel(with: URLSessionWebSocketTask.CloseCode.goingAway, reason: nil)
-        let failure = DshError(
-            code: DshError.Code.protocolInvalidFrame,
-            retryable: true,
-            message: "remote.mux: \(reason)")
-        for (_, sink) in pending {
-            sink.finish(throwing: failure)
-        }
-        handler?(failure)
-    }
-
     // MARK: Send
 
     private func enqueue(_ frame: MuxClientFrame) {
@@ -460,12 +452,14 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         }
         frameLogger?(.outbound, frame.jsonValue)
         lock.lock()
-        let socket = webSocket
-        let previous = sendChain
-        guard let socket, !closed else {
+        guard let socket = webSocket, !closed else {
             lock.unlock()
             return
         }
+        // Ordering is per socket: a frame's `open` must precede its `item`, but a
+        // frame for the previous generation has nothing to say to this one.
+        let previous = sendChainSocket === socket ? sendChain : nil
+        sendChainSocket = socket
         // Ordered writes: a logical stream's `open` must precede its `item`.
         let chain = Task { [logger] in
             _ = await previous?.value

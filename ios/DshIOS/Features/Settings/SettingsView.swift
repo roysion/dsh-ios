@@ -646,6 +646,9 @@ struct SettingsView: View {
         guard force || !didLoad else { return }
         didLoad = true
         isLoading = true
+        // Deferred so a cancelled Task or a hung await cannot strand `isLoading` at
+        // true, which would leave every control on this screen disabled for good.
+        defer { isLoading = false }
         loadFailure = nil
 
         defaultSelection = DefaultModelPreference.load(hostId: host.id)
@@ -680,8 +683,6 @@ struct SettingsView: View {
         if !failures.isEmpty {
             loadFailure = DshError(code: "settings/partial", message: failures.joined(separator: "；"))
         }
-
-        isLoading = false
     }
 
     private func reconnect() {

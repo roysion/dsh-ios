@@ -259,30 +259,55 @@ struct SectionHeader: View {
 }
 
 /// Monospace text block with horizontal scrolling (long commands, paths, JSON).
+///
+/// `fixedSize(horizontal: true)` pins the width to the longest line, so a multi-MB
+/// `tool/result` (a whole log or a base64 blob) makes layout stall on the main
+/// thread for seconds. Below the cap the text wraps instead, trading horizontal
+/// scroll for instant layout; the cap is a render budget, not a product limit.
 struct MonoBlock: View {
     let text: String
     var showsDollar: Bool = false
     var maxHeight: CGFloat = 180
 
+    /// Render budget, not a product limit: width follows the longest line, so a
+    /// few MB of text would freeze layout on the main thread for seconds. Past
+    /// the cap we lay out only the head and say so below the scroll area.
+    private static let layoutCap = 20_000
+
+    /// The head we actually lay out, and whether anything was dropped.
+    private var layoutText: String {
+        text.count > Self.layoutCap ? String(text.prefix(Self.layoutCap)) : text
+    }
+
+    private var isTruncated: Bool { text.count > Self.layoutCap }
+
     var body: some View {
         // Two-axis: the height cap is a viewport, not a clip. At large Dynamic
         // Type a multi-line command or JSON payload is taller than the cap, and a
         // horizontal-only scroll would hide the rest with no way to reach it.
-        ScrollView([.horizontal, .vertical], showsIndicators: false) {
-            HStack(alignment: .top, spacing: 0) {
-                if showsDollar {
-                    Text("$ ")
+        VStack(alignment: .leading, spacing: DshSpacing.xxs) {
+            ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                HStack(alignment: .top, spacing: 0) {
+                    if showsDollar {
+                        Text("$ ")
+                            .font(DshFont.monoFootnote)
+                            .foregroundColor(DshColor.textTertiary)
+                    }
+                    Text(layoutText)
                         .font(DshFont.monoFootnote)
-                        .foregroundColor(DshColor.textTertiary)
+                        .foregroundColor(DshColor.codeText)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: !isTruncated, vertical: true)
                 }
-                Text(text)
-                    .font(DshFont.monoFootnote)
-                    .foregroundColor(DshColor.codeText)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: true, vertical: true)
+                .padding(.horizontal, DshSpacing.m)
+                .padding(.vertical, DshSpacing.s)
             }
-            .padding(.horizontal, DshSpacing.m)
-            .padding(.vertical, DshSpacing.s)
+            if isTruncated {
+                Text("内容过长，仅显示前 \(Self.layoutCap) 个字符")
+                    .font(DshFont.caption2)
+                    .foregroundColor(DshColor.textTertiary)
+                    .padding(.horizontal, DshSpacing.m)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(maxHeight: maxHeight, alignment: .topLeading)

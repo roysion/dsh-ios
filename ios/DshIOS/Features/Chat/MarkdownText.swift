@@ -348,10 +348,27 @@ struct MarkdownText: View {
 }
 
 /// Fenced code: monospace, one line per row, horizontal scroll, copy button.
+///
+/// `fixedSize(horizontal: true)` pins the width to the longest line, so a block
+/// holding a few MB (a base64 blob or a full log) would freeze layout on the main
+/// thread. Below the cap the text wraps instead; the cap is a render budget, not a
+/// product limit, and the copy button still carries the full source.
 struct CodeBlockView: View {
     let language: String?
     let code: String
     @State private var copied = false
+
+    /// Render budget, not a product limit: width follows the longest line, so a few
+    /// MB of text would freeze layout on the main thread. Past the cap we render the
+    /// head and say so below the scroll area; copy still uses the full `code`.
+    private static let layoutCap = 20_000
+
+    /// The head we actually lay out, and whether anything was dropped.
+    private var layoutText: String {
+        code.count > Self.layoutCap ? String(code.prefix(Self.layoutCap)) : code
+    }
+
+    private var isTruncated: Bool { code.count > Self.layoutCap }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DshSpacing.xs) {
@@ -378,12 +395,18 @@ struct CodeBlockView: View {
             }
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(code)
+                Text(layoutText)
                     .font(DshFont.monoFootnote)
                     .foregroundColor(DshColor.codeText)
                     .textSelection(.enabled)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: !isTruncated, vertical: false)
                     .padding(.bottom, 2)
+            }
+
+            if isTruncated {
+                Text("内容过长，仅显示前 \(Self.layoutCap) 个字符")
+                    .font(DshFont.caption2)
+                    .foregroundColor(DshColor.textTertiary)
             }
         }
         .padding(DshSpacing.s)

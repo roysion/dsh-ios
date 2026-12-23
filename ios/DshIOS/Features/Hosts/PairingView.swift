@@ -156,6 +156,19 @@ struct PairingView: View {
                     scanner.stop()
                 }
             }
+            // Watchdog: if store.pair/addManual never returns (half-dead
+            // host, hung socket), `isPairing` would stay true — the overlay
+            // spins forever and `interactiveDismissDisabled` traps the sheet.
+            // The `.task(id:)` restarts when isPairing flips, so one watchdog
+            // covers both pairing paths that share the flag.
+            .task(id: isPairing) {
+                guard isPairing else { return }
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard isPairing else { return }
+                isPairing = false
+                validationMessage = "配对超时：主机没有回应。请确认主机在运行、地址正确，然后重试。"
+                DiagnosticsLog.shared.record("pairing", "pair timeout")
+            }
         }
     }
 

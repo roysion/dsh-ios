@@ -219,6 +219,9 @@ final class IPADownloader: NSObject, ObservableObject {
     private var startedAt: Date?
     private var continuation: CheckedContinuation<URL, Error>?
     private var cancelRequested = false
+    /// Timestamp of the last published progress sample, used to coalesce the
+    /// delegate's per-chunk callbacks down to a UI-friendly rate.
+    private var lastProgressAt: Date?
 
     /// The IPA already on disk for `version`, if the previous download survived.
     func existingFile(for version: AppVersion) -> URL? {
@@ -238,6 +241,8 @@ final class IPADownloader: NSObject, ObservableObject {
         destinationURL = destination
         expectedBytes = release.ipa.size ?? 0
         progress = DownloadProgress(bytesReceived: 0, bytesExpected: expectedBytes, bytesPerSecond: 0)
+        // Fresh throttle window per transfer; the first callback always lands.
+        lastProgressAt = nil
         startedAt = Date()
         isDownloading = true
 
@@ -286,7 +291,23 @@ final class IPADownloader: NSObject, ObservableObject {
 
     // MARK: Main-actor continuation handling
 
+    /// Coalesces progress publishes to ~10 Hz. A fast network can fire the
+    /// delegate's `didWriteData` dozens of times a second; republishing
+    /// `@Published progress` that often repaints the whole update screen for no
+    /// visible gain. The final, 100% sample always lands — callers depend on it —
+    /// so the throttle only skips in-flight samples.
+    private static let progressInterval: TimeInterval = 0.1
+
     private func handleProgress(totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        // Not yet complete and inside the throttle window: drop this sample. The
+        // last write still reaches us because the completion check exempts it.
+        let finished = totalBytesExpectedToWrite > 0
+            && totalBytesWritten >= totalBytesExpectedToWrite
+        if !finished, let last = lastProgressAt,
+           Date().timeIntervalSince(last) < Self.progressInterval {
+            return
+        }
+        lastProgressAt = Date()
         let expected = max(expectedBytes, totalBytesExpectedToWrite)
         let elapsed = startedAt.map { Date().timeIntervalSince($0) } ?? 0
         let speed = elapsed > 0.4 ? Double(totalBytesWritten) / elapsed : 0

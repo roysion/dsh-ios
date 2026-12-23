@@ -422,3 +422,48 @@ sizes.
 | session list | four swipe actions × 84 pt overflow a 320 pt row, putting 删除 partially outside the clip | 72 pt each (4 × 72 = 288) |
 | questions | two id-less questions shared one selection state in the card, and the answer could not be routed back | an id-less question gets a stable synthetic `q<index>` |
 | Dynamic Type | host names truncated to a few glyphs while the origin was truncated in the middle, so two hosts on one LAN looked identical | two lines for the name, three for a session title |
+
+## Phase 12 — Field report 7: the freeze after send, and the four faults behind it
+
+| Report | What was actually wrong | Fix |
+|---|---|---|
+| 「手机端会话里点发送后界面冻结：光标还在闪，点任何按钮、任何地方都没反应」 | the live draft was a row **inside `items`**, and every streamed chunk republished `items` *and* `streamingText`. `ChatView.body` reads `items`, so one chunk re-evaluated the whole screen: the transcript grouping pass over every event, a `LazyVStack` diff of every realised row, the Markdown memo (keyed on a growing prefix, so always a miss → a full re-parse), the 10 Hz text pacer and a `scrollTo` every 80 ms. The main actor's queue grew faster than it drained, so tap events were never delivered — while Core Animation kept running, which is exactly the reported "the caret still blinks, nothing responds" | ``StreamingDraftStore``: the live attempt left `items` entirely. A chunk publishes only to that store, and the one row that renders it (`ChatLiveDraftRow`) is its only observer. `isStreaming` is now set through a change-guarded setter — `@Published` fires on *every* assignment, so `isStreaming = true` on the chunk path was itself a whole-screen invalidation. Tail-following became a 5 Hz tick instead of a per-chunk scroll |
+| "sometimes it never comes back" | the reconnect supervisor was **edge-triggered**: it parked on a continuation and `handleLoss` resumed whoever was parked. A loss that arrived while `reconnectUntilReady()` was already running resumed nobody, so the supervisor parked for good with a dead socket: `session/follow` never reopened and the transcript stopped updating | a level-triggered `pendingLosses` counter: a loss is *kept* until the supervisor consumes it, so no wake-up can be lost |
+| "reconnects in a loop, and the messages stay missing" | `MuxSocket.sendChain` was process-wide. `Task.value` cannot be cancelled and `URLSessionWebSocketTask.send` on a dead socket does not fail fast, so after a reconnect the new socket's `open` frame queued behind a send that would never return — `$events` never became ready, the 15 s ready deadline fired, and every generation died the same way | the write chain is per socket: a chain belonging to a socket that is gone is dropped, not awaited |
+| "one bad frame kills the connection" | `protocolFailure` tore the whole socket down on any frame this build did not recognise (a proxy's plain-text notice, a frame kind added by a newer Host) | unknown frames are logged and dropped; only a genuine transport failure starts a reconnect |
+
+The rest of the sweep, from the same two audits:
+
+| Area | Defect | Fix |
+|---|---|---|
+| transcript memory | an evicted chat model kept its `session/follow` loop and its `$events` subscription alive for the life of the process, so every conversation ever visited kept re-applying frames on the main actor | `HostChatModel.shutdown()` cancels both tasks and clears the draft store; the LRU eviction and `dropChatModels` call it |
+| `$events` bursts | a reconnect replays a buffered burst; consuming it without a suspension point starved the main actor | `$events` and `workspace/follow` `await Task.yield()` every 16 items, and the chat model resubscribes instead of going permanently deaf when a bus finishes |
+| workspace decode | two `ISO8601DateFormatter`s were built per workspace per baseline frame | two cached parsers (main-actor only, which is where every projection decode runs) |
+| huge payloads | `MonoBlock` and `CodeBlockView` laid out the whole string with `fixedSize(horizontal: true)`, so a multi-MB `tool/result` or code block stalled layout for seconds | a 20 000-character render budget plus a 内容过长 note; the copy button still carries the full text |
+| download | `URLSessionDownloadDelegate` published progress per network chunk, repainting the update screen hundreds of times a second | coalesced to 10 Hz, with the 100 % sample always landing |
+| diagnostics | two producers (`DiagnosticsLog`'s queue and the stall watchdog's) appended to one `FileHandle` — lines could interleave or vanish, i.e. exactly the records that matter after a freeze; the shared `ISO8601DateFormatter` is not thread-safe; the export cache key was `entries.count`, which stops changing once the ring is full, so the report could stay stale forever; startup read the whole 256 KB; the category was parsed from the *last* `]`, cutting a message that contains brackets | one serial queue owns the file, lock-protected timestamp accessors, a monotonic `sequence` in the cache key, a 64 KB tail read, and the first `"] "` closes the category |
+| watchdog | a backgrounded app looked like a multi-hour freeze, so the first tick after returning wrote a phantom stall that buried the real one | `MainThreadWatchdog.reset()` on `scenePhase == .active` |
+| host list | the update-check `.alert` was attached inside a `ToolbarItem`, where it silently fails to present; `isCheckingUpdates` could be stranded true; each row resolved `status(for:)` twice per frame | the alert moved to the body top level, `defer` for the flag, one status lookup per row |
+| pairing | if `store.pair` never returned, `isPairing` stayed true — the spinner ran forever and `interactiveDismissDisabled` trapped the sheet, which reads as "nothing responds" | a 60 s watchdog via `.task(id: isPairing)` that clears the flag and says so |
+| settings | `isLoading` and `isChecking` were cleared only on the success path; 已复制 never reset; an empty session/host name was silently ignored | `defer` for both flags, a 1.6 s reset, and a visible 不能为空 message |
+
+Verification: the Linux type-check harness compiles `Core/` plus the update and
+diagnostics code, and all **76 tests pass, 0 failures** after these changes —
+`TranscriptTests` now asserts the new contract (a streamed draft leaves `items`
+empty and lives in `stream`, and the durable message clears it). Every touched
+SwiftUI file was parse-checked with `swiftc -parse`; the real compile of the
+app target happens in `ios-tests.yml` on the macOS runner, which is the gate
+this phase needs before a tag.
+
+Deliberately still open:
+
+- `UpdateCoordinator` still forwards `UpdateChecker.objectWillChange`; because
+  `UpdatePhase.downloading` carries the progress value, the update card still
+  re-renders per sample. Throttling the *source* (10 Hz) is what makes that
+  harmless; coalescing it further needs a phase snapshot and is its own round.
+- The diagnostics export renders the in-memory ring only. The on-disk tail is
+  replayed *at launch*, not merged at export time, so a session that stays open
+  for days exports a shorter window than the file holds.
+- The update checksum gate is still skipped when no digest was published, four
+  settings RPCs still share one `do/catch`, and swipe actions can still overflow
+  a narrow row (all recorded in Phase 9/10).

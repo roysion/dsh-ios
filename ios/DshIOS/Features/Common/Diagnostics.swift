@@ -32,6 +32,12 @@ final class DiagnosticsLog: ObservableObject {
 
     /// Last rendered report, keyed by everything that feeds it (see `export`).
     private var exportCache: (key: String, text: String)?
+    /// Bumped whenever the ring buffer changes.
+    ///
+    /// `entries.count` alone is not a cache key: once the ring is full every new
+    /// line replaces an old one and the count never moves again, so the export
+    /// would have kept returning the report it rendered minutes earlier.
+    private var sequence = 0
 
     /// The log is also appended to this file.
     ///
@@ -39,9 +45,6 @@ final class DiagnosticsLog: ObservableObject {
     /// export anything), and an in-memory ring buffer dies with the process. On
     /// disk the history survives, so the report exported after the next launch
     /// still shows what happened before the freeze.
-    /// Serial, off the main actor: appending must never be able to slow a frame.
-    private let queue = DispatchQueue(label: "dev.dshios.diagnostics", qos: .utility)
-
     private init() {
         loadFromDisk()
     }
@@ -57,15 +60,14 @@ final class DiagnosticsLog: ObservableObject {
         if entries.count > capacity {
             entries.removeFirst(entries.count - capacity)
         }
+        sequence += 1
         appendToDisk(entry)
     }
 
     func clear() {
         entries.removeAll()
-        queue.async { [fileURL] in
-            guard let fileURL else { return }
-            try? FileManager.default.removeItem(at: fileURL)
-        }
+        sequence += 1
+        DiagnosticsFile.clear()
     }
 
     // MARK: - On-disk history
@@ -74,29 +76,34 @@ final class DiagnosticsLog: ObservableObject {
 
     private func appendToDisk(_ entry: DiagnosticsEntry) {
         let line = DiagnosticsFile.line(at: entry.at, category: entry.category, message: entry.message)
-        queue.async { DiagnosticsFile.append(line) }
+        DiagnosticsFile.append(line)
     }
 
     /// Replays the tail of the file into the in-memory ring at launch.
     private func loadFromDisk() {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL),
-              let text = String(data: data, encoding: .utf8) else { return }
-        let lines = text.split(separator: "\n").suffix(capacity)
-        for line in lines {
-            // `<timestamp> [category] message`
+        // Only the tail is replayed: the file is capped at 256 KB and the ring
+        // keeps the newest `capacity` lines anyway, so reading all of it bought
+        // nothing and cost a quarter-megabyte read on the startup path.
+        guard let text = DiagnosticsFile.readTail(maxBytes: 64 * 1024) else { return }
+        for line in text.split(separator: "\n").suffix(capacity) {
+            // `<timestamp> [category] message`. A category never contains "]", so
+            // the first "] " closes it. Searching for the *last* "]" cut a message
+            // that itself contains brackets into the category.
             guard let open = line.firstIndex(of: "["),
-                  let close = line.lastIndex(of: "]"),
-                  close > open else { continue }
+                  let close = line.range(
+                    of: "] ", range: line.index(after: open)..<line.endIndex)?.lowerBound
+            else { continue }
             let stamp = line[line.startIndex..<open].trimmingCharacters(in: .whitespaces)
             let category = line[line.index(after: open)..<close]
             let message = line[line.index(after: close)...].trimmingCharacters(in: .whitespaces)
             entries.append(DiagnosticsEntry(
                 id: UUID(),
-                at: DiagnosticsFile.formatter.date(from: stamp) ?? Date(),
+                at: DiagnosticsFile.date(from: stamp) ?? Date(),
                 category: String(category),
                 message: message
             ))
         }
+        sequence += 1
     }
 
     /// A copy-pasteable report. `host`/`fingerprint` are optional so the bundle
@@ -105,7 +112,7 @@ final class DiagnosticsLog: ObservableObject {
         // The Settings screen evaluates this several times per body pass (share
         // item, copy button, log row) and every evaluation redacts the whole ring
         // buffer with four regexes. Cache on everything that can change the text.
-        let key = "\(entries.count)|\(host?.id ?? "-")|\(appVersion)|\(status?.state.rawValue ?? "-")|\(fingerprint ?? "-")"
+        let key = "\(sequence)|\(entries.count)|\(host?.id ?? "-")|\(appVersion)|\(status?.state.rawValue ?? "-")|\(fingerprint ?? "-")"
         if let cache = exportCache, cache.key == key {
             return cache.text
         }
@@ -136,10 +143,8 @@ final class DiagnosticsLog: ObservableObject {
         }
         lines.append("")
         lines.append("## log (\(entries.count) entries)")
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         for entry in entries {
-            lines.append("\(formatter.string(from: entry.at)) [\(entry.category)] \(entry.message)")
+            lines.append("\(DiagnosticsFile.formatted(entry.at)) [\(entry.category)] \(entry.message)")
         }
         let text = Self.redact(lines.joined(separator: "\n"))
         exportCache = (key: key, text: text)
@@ -182,11 +187,37 @@ final class DiagnosticsLog: ObservableObject {
 enum DiagnosticsFile {
     static let capBytes = 256 * 1024
 
-    static let formatter: ISO8601DateFormatter = {
+    /// The one queue that touches the file.
+    ///
+    /// Appends arrive from the main actor (`DiagnosticsLog`) *and* from the stall
+    /// watchdog's own queue. Two producers opened the same `FileHandle`, seeked to
+    /// the end and wrote independently, so lines could interleave or vanish —
+    /// exactly the records that matter after a freeze.
+    private static let queue = DispatchQueue(label: "dev.dshios.diagnostics.file", qos: .utility)
+
+    private static let formatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
+
+    /// `ISO8601DateFormatter` is not thread-safe, and formatting happens on the
+    /// main actor and on the watchdog queue.
+    private static let formatterLock = NSLock()
+
+    /// The timestamp shape used on every line.
+    static func formatted(_ date: Date) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return formatter.string(from: date)
+    }
+
+    /// Parses a timestamp written by ``formatted(_:)``.
+    static func date(from text: String) -> Date? {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return formatter.date(from: text)
+    }
 
     static var url: URL? {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -199,11 +230,50 @@ enum DiagnosticsFile {
     }
 
     static func line(at date: Date, category: String, message: String) -> String {
-        "\(formatter.string(from: date)) [\(category)] \(message)"
+        "\(formatted(date)) [\(category)] \(message)"
     }
 
     /// Appends one already-formatted line, rotating when the file gets too big.
     static func append(_ line: String) {
+        queue.async { write(line) }
+    }
+
+    /// Deletes the file (serialised with the appends).
+    static func clear() {
+        queue.async {
+            guard let fileURL = url else { return }
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
+    /// The last `maxBytes` of the file, decoded and trimmed to a whole line.
+    ///
+    /// Called once at launch. Bounded on purpose: the caller replays it into a
+    /// ring buffer with a fixed capacity, so the rest of the file could never be
+    /// shown, and the read runs on whatever queue the caller is on.
+    static func readTail(maxBytes: Int) -> String? {
+        guard let fileURL = url,
+              let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
+        do {
+            try handle.seek(toOffset: start)
+        } catch {
+            return nil
+        }
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return nil }
+        var text = String(decoding: data, as: UTF8.self)
+        if start > 0, let newline = text.firstIndex(of: "\n") {
+            // The window almost always starts mid-line; that fragment is not a
+            // record and would parse into a category named after half a message.
+            text = String(text[text.index(after: newline)...])
+        }
+        return text
+    }
+
+    /// The actual append; only ever runs on ``queue``.
+    private static func write(_ line: String) {
         guard let url, let data = (line + "\n").data(using: .utf8) else { return }
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
@@ -280,6 +350,20 @@ final class MainThreadWatchdog {
         lock.unlock()
     }
 
+    /// Forgets the current silence window, without logging anything.
+    ///
+    /// A suspended app, a backgrounded app or a debugger pause is not a freeze.
+    /// Without this the first tick after the app came back saw hours of "silence"
+    /// and wrote a phantom multi-hour stall into the log, which is exactly the
+    /// entry that would bury a real one in the next export.
+    func reset() {
+        lock.lock()
+        lastBeat = Date()
+        stallBegan = nil
+        lastReminder = Date.distantPast
+        lock.unlock()
+    }
+
     private func sample() {
         let now = Date()
         lock.lock()
@@ -292,7 +376,7 @@ final class MainThreadWatchdog {
                 line = DiagnosticsFile.line(
                     at: now,
                     category: "stall",
-                    message: "main thread unresponsive since \(DiagnosticsFile.formatter.string(from: lastBeat))")
+                    message: "main thread unresponsive since \(DiagnosticsFile.formatted(lastBeat))")
             } else if now.timeIntervalSince(lastReminder) >= reminder {
                 lastReminder = now
                 line = DiagnosticsFile.line(

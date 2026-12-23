@@ -450,7 +450,12 @@ struct SessionListView: View {
 
     private func commitHostRename() {
         let name = hostRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
+        // An empty name used to return silently: the alert closed and nothing
+        // happened, so the user could not tell what they had done wrong.
+        guard !name.isEmpty else {
+            actionErrorMessage = "主机名不能为空。"
+            return
+        }
         Task {
             do {
                 try await store.rename(host, to: name)
@@ -623,8 +628,13 @@ struct SessionListView: View {
     private func commitRename() {
         guard let item = renamingSession else { return }
         let newTitle = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Validate before clearing the pending session: clearing it first closed the
+        // rename alert with no feedback when the title was empty.
+        guard !newTitle.isEmpty else {
+            actionErrorMessage = "会话名不能为空。"
+            return
+        }
         renamingSession = nil
-        guard !newTitle.isEmpty else { return }
         Task {
             do {
                 try await session.renameSession(item.id, to: newTitle)

@@ -136,6 +136,9 @@ struct RootView: View {
             // certainly dead, so re-establish every known host. Failures are
             // surfaced through each host's status, not as a modal.
             guard phase == .active else { return }
+            // A background suspension is not a freeze: restart the watchdog's
+            // clock so the first tick back does not log hours of phantom silence.
+            MainThreadWatchdog.shared.reset()
             Task { await store.refreshAll() }
             // A release may have been published while the app sat in the
             // background; the update card is checked again (throttled).

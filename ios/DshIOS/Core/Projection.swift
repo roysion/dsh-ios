@@ -277,6 +277,60 @@ public protocol ChatModel: ObservableObject {
 
 // MARK: - HostChatModel
 
+/// The live assistant attempt, published **separately** from the transcript.
+///
+/// This type exists for one reason. A streamed reply changes many times a second,
+/// and anything a SwiftUI view reads through an `@ObservedObject` invalidates that
+/// view's whole `body`. While the draft row lived inside `items`, every chunk
+/// re-evaluated the entire chat screen — the transcript's grouping pass, every
+/// realised row, the header and the composer — which is the reported "after
+/// tapping send, taps do nothing". Chunks now land here: only the one row that
+/// observes this object re-renders, and the transcript is untouched until a
+/// *durable* event arrives.
+@MainActor
+public final class StreamingDraftStore: ObservableObject {
+    /// The partial reply text of the live attempt ("" when idle).
+    @Published public private(set) var text: String = ""
+    /// The partial reasoning of the live attempt ("" when idle).
+    @Published public private(set) var reasoning: String = ""
+    /// Streamed tool calls that have no durable `tool/call` row yet.
+    @Published public private(set) var toolCalls: [ChatItem] = []
+    /// Whether an attempt is on screen right now.
+    @Published public private(set) var active: Bool = false
+    /// Whether the attempt is still receiving deltas (drives the tail cursor).
+    @Published public private(set) var streaming: Bool = false
+    /// Attempt identity, so the row can key its pacer per attempt.
+    @Published public private(set) var attemptId: String = ""
+
+    public init() {}
+
+    /// Applies one snapshot of the draft, publishing only the fields that changed.
+    ///
+    /// `@Published` fires on every assignment, so these `if` guards are load
+    /// bearing: a chunk that only appends text must not also invalidate on
+    /// `reasoning`, `toolCalls` or `streaming`.
+    func update(
+        text: String,
+        reasoning: String,
+        toolCalls: [ChatItem],
+        active: Bool,
+        streaming: Bool,
+        attemptId: String
+    ) {
+        if self.text != text { self.text = text }
+        if self.reasoning != reasoning { self.reasoning = reasoning }
+        if self.toolCalls != toolCalls { self.toolCalls = toolCalls }
+        if self.active != active { self.active = active }
+        if self.streaming != streaming { self.streaming = streaming }
+        if self.attemptId != attemptId { self.attemptId = attemptId }
+    }
+
+    /// Clears the live row (turn ended, stream lost, screen rebuilt).
+    func clear() {
+        update(text: "", reasoning: "", toolCalls: [], active: false, streaming: false, attemptId: "")
+    }
+}
+
 /// Transcript assembly and prompt control for one session of one host.
 ///
 /// The merge is the whole point of this type:
@@ -293,6 +347,11 @@ public final class HostChatModel: ObservableObject, ChatModel {
     public let sessionId: String
     /// The owning connection (reconnects, approvals, unary calls).
     public let session: HostSession
+    /// The live draft row's own observable; see ``StreamingDraftStore``.
+    ///
+    /// It is deliberately *not* folded into this object's `@Published` surface: a
+    /// streamed chunk must invalidate one row, not the whole screen.
+    public let stream = StreamingDraftStore()
 
     @Published public private(set) var sessions: [SessionSummary]
     @Published public private(set) var items: [ChatItem]
@@ -332,8 +391,6 @@ public final class HostChatModel: ObservableObject, ChatModel {
     private var eventTask: Task<Void, Never>?
     private var observedGeneration: Int = -1
     private var hasLoaded = false
-    /// How many streamed tool-call rows the current `items` holds for the draft.
-    private var liveDraftToolRows = 0
     private var pendingPromptRequestId: String?
 
     /// Live model attempt: text/reasoning deltas and streamed tool calls.
@@ -416,10 +473,14 @@ public final class HostChatModel: ObservableObject, ChatModel {
     // MARK: Derived
 
     /// The partial assistant text of the live attempt ("" when idle).
-    @Published public private(set) var streamingText: String = ""
+    ///
+    /// Deliberately *not* `@Published`: it is the fastest-changing value in the
+    /// app, and republishing it here invalidated the whole chat screen on every
+    /// streamed chunk. The one row that displays it observes ``stream``.
+    public var streamingText: String { stream.text }
 
     /// The partial reasoning of the live attempt ("" when idle).
-    @Published public private(set) var streamingReasoning: String = ""
+    public var streamingReasoning: String { stream.reasoning }
 
     public var canSend: Bool { connectionState == .connected && !isSending }
 
@@ -566,7 +627,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
             guard let identifier = args.first?.stringValue, identifier == sessionId,
                   args.count > 1, let running = args[1].boolValue else { return }
             if !running {
-                isStreaming = false
+                setStreaming(false)
                 if var current = draft {
                     current.streaming = false
                     draft = current
@@ -757,7 +818,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
             }
             draft = activeDraft
         }
-        isStreaming = draft?.streaming ?? false
+        setStreaming(draft?.streaming ?? false)
         DiagnosticsLog.shared.record(
             "chat",
             "snapshot records=\(object["records"]?.arrayValue?.count ?? 0) log=\(log.count) seq=\(cursor)")
@@ -784,7 +845,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 draft = nil
             }
         case "turn/end":
-            isStreaming = false
+            setStreaming(false)
             if var current = draft {
                 current.streaming = false
                 draft = current
@@ -813,7 +874,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 reasoning: "",
                 streaming: true,
                 toolCalls: [])
-            isStreaming = true
+            setStreaming(true)
             rebuildItems()
         case "chunk":
             var current = draft ?? Draft(
@@ -846,8 +907,9 @@ public final class HostChatModel: ObservableObject, ChatModel {
             }
             assistantRevision = revision
             draft = current
-            isStreaming = true
-            updateLiveDraft()
+            setStreaming(true)
+            // Only this one push; the transcript is untouched until it is durable.
+            publishDraft()
         case "end":
             assistantRevision = revision
             let outcome = object["outcome"]?.objectValue ?? [:]
@@ -860,7 +922,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 // The durable `assistant/message` already took the row over.
                 draft = nil
             }
-            isStreaming = false
+            setStreaming(false)
             rebuildItems()
         default:
             break
@@ -891,38 +953,49 @@ public final class HostChatModel: ObservableObject, ChatModel {
 
     // MARK: Transcript rendering
 
-    /// Rebuilds ``items`` from the merged log and the live draft.
+    /// Publishes the live attempt to ``stream`` — and nowhere else.
     ///
-    /// Deterministic and idempotent: applying the same records twice yields the
-    /// same rows because the log is keyed by `seq`.
-    /// Refreshes the trailing draft row in place instead of re-deriving the log.
+    /// A chunk used to republish `items` (plus `streamingText`), which re-derived
+    /// the whole transcript and re-laid out every realised row once per token. On
+    /// a long session the main actor queue grew faster than it drained, so taps
+    /// stopped being delivered while Core Animation (the caret) kept running —
+    /// exactly the reported "tap send, then the screen is frozen".
     ///
-    /// `rebuildItems()` walks every durable event and rebuilds a `ChatItem` for
-    /// each one. Doing that once per streamed chunk made the main thread Θ(events)
-    /// per token, so a long session froze the screen while the reply streamed —
-    /// the reported "send a message and everything stops responding". A chunk only
-    /// ever changes the last draft row, so mutate that row and leave the rest of
-    /// `items` alone.
-    private func updateLiveDraft() {
-        guard let draft else { return }
-        streamingText = draft.text
-        streamingReasoning = draft.reasoning
-        guard let index = items.lastIndex(where: { $0.id == "draft:\(draft.attemptId)" }) else {
-            // First chunk of an attempt: the row does not exist yet.
-            rebuildItems()
+    /// The draft is deliberately *not* part of `items` any more: it has its own
+    /// observable, so a chunk invalidates the one row that renders it.
+    private func publishDraft() {
+        guard let draft else {
+            stream.clear()
             return
         }
-        if draft.toolCalls.count != liveDraftToolRows {
-            // Streamed tool calls add rows of their own; that is rare enough to be
-            // worth a full rebuild.
-            rebuildItems()
-            return
+        var toolRows: [ChatItem] = []
+        toolRows.reserveCapacity(draft.toolCalls.count)
+        for tool in draft.toolCalls {
+            toolRows.append(ChatItem(
+                id: "draft-tool:\(draft.attemptId):\(tool.index)",
+                role: .tool,
+                streaming: true,
+                toolName: tool.name,
+                toolArguments: tool.arguments,
+                toolStatus: .streaming))
         }
-        var updated = items
-        updated[index].text = draft.text
-        updated[index].reasoning = draft.reasoning
-        updated[index].streaming = draft.streaming
-        items = updated
+        stream.update(
+            text: draft.text,
+            reasoning: draft.reasoning,
+            toolCalls: toolRows,
+            active: true,
+            streaming: draft.streaming,
+            attemptId: draft.attemptId)
+    }
+
+    /// Sets ``isStreaming`` only when it actually changes.
+    ///
+    /// `@Published` sends `objectWillChange` on *every* assignment — an unguarded
+    /// `isStreaming = true` on the chunk path republished this object once per
+    /// token and dragged the entire chat screen back into the per-chunk
+    /// invalidation that ``StreamingDraftStore`` exists to avoid.
+    private func setStreaming(_ value: Bool) {
+        if isStreaming != value { isStreaming = value }
     }
 
     private func rebuildItems() {
@@ -966,48 +1039,9 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 break
             }
         }
-        if let draft {
-            built.append(ChatItem(
-                id: "draft:\(draft.attemptId)",
-                role: .assistant,
-                seq: nil,
-                time: nil,
-                text: draft.text,
-                reasoning: draft.reasoning,
-                streaming: draft.streaming,
-                interrupted: false,
-                isFinalAnswer: false,
-                toolName: nil,
-                toolArguments: nil,
-                toolResult: nil,
-                toolStatus: nil,
-                noticeKind: nil,
-                failureMessage: nil,
-                attachments: []))
-            for tool in draft.toolCalls {
-                built.append(ChatItem(
-                    id: "draft-tool:\(draft.attemptId):\(tool.index)",
-                    role: .tool,
-                    seq: nil,
-                    time: nil,
-                    text: "",
-                    reasoning: "",
-                    streaming: true,
-                    interrupted: false,
-                    isFinalAnswer: false,
-                    toolName: tool.name,
-                    toolArguments: tool.arguments,
-                    toolResult: nil,
-                    toolStatus: .streaming,
-                    noticeKind: nil,
-                    failureMessage: nil,
-                    attachments: []))
-            }
-        }
         items = built
-        streamingText = draft?.text ?? ""
-        streamingReasoning = draft?.reasoning ?? ""
-        liveDraftToolRows = draft?.toolCalls.count ?? 0
+        // The live attempt never lives in `items`; it goes to its own observable.
+        publishDraft()
     }
 
     private func toolStatus(for event: SessionLogEvent) -> ChatItem.Status {
@@ -1241,7 +1275,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
     public func stop() async {
         do {
             try await session.api.cancel(sessionId)
-            isStreaming = false
+            setStreaming(false)
             if var current = draft {
                 current.streaming = false
                 draft = current
@@ -1250,6 +1284,22 @@ public final class HostChatModel: ObservableObject, ChatModel {
         } catch {
             lastError = DshError.normalize(error)
         }
+    }
+
+    /// Stops all work owned by this model.
+    ///
+    /// Called when the model is evicted from the chat cache or its host goes
+    /// away. Without it an evicted model kept its `session/follow` loop and its
+    /// `$events` subscription alive for the life of the process: every open
+    /// conversation ever visited stayed on the main actor, re-applying every
+    /// frame and rebuilding its transcript — work that can only add latency to
+    /// the screen the user is actually looking at.
+    public func shutdown() {
+        followTask?.cancel()
+        followTask = nil
+        eventTask?.cancel()
+        eventTask = nil
+        stream.clear()
     }
 
     // MARK: Approvals and questions
@@ -1703,6 +1753,9 @@ public final class HostStore: ObservableObject {
     /// @param host - host whose models are stale.
     private func dropChatModels(for host: HostRef) {
         let prefix = host.id + HostStore.chatKeySeparator
+        for (key, model) in chatModels where key.hasPrefix(prefix) {
+            model.shutdown()
+        }
         chatModels = chatModels.filter { !$0.key.hasPrefix(prefix) }
         chatModelOrder.removeAll { $0.hasPrefix(prefix) }
     }
@@ -1719,7 +1772,7 @@ public final class HostStore: ObservableObject {
         // evicted model simply asks for it again.
         while chatModels.count >= HostStore.maxCachedChats, let oldest = chatModelOrder.first {
             chatModelOrder.removeFirst()
-            chatModels.removeValue(forKey: oldest)
+            chatModels.removeValue(forKey: oldest)?.shutdown()
         }
         let model = HostChatModel(host: host, sessionId: sessionId, session: session(for: host))
         chatModels[key] = model

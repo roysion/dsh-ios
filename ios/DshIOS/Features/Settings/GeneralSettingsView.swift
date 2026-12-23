@@ -180,6 +180,11 @@ struct GeneralSettingsView: View {
                 UIPasteboard.general.string = DiagnosticsLog.shared.export(
                     host: nil, status: nil, fingerprint: nil, appVersion: appVersion)
                 copiedReport = true
+                // Reset the label, like the code-block copy button: otherwise the
+                // button reads "已复制" forever and a second copy looks like a no-op.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                    copiedReport = false
+                }
             } label: {
                 Label(copiedReport ? "已复制诊断报告" : "复制诊断报告", systemImage: "doc.on.doc")
             }
@@ -231,11 +236,15 @@ struct GeneralSettingsView: View {
     // MARK: Actions
 
     private func checkForUpdates() {
-        guard !isChecking else { return }
+        // Also consult the coordinator: a check started elsewhere (the update banner)
+        // leaves this view's own flag false while a check is already running.
+        guard !isChecking, !updates.isChecking else { return }
         isChecking = true
         Task {
+            // Reset on every exit path (throw, cancellation); otherwise the button
+            // would stay disabled forever if the Task died before its last line.
+            defer { isChecking = false }
             await updates.checkNow()
-            isChecking = false
         }
     }
 }

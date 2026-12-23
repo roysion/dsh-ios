@@ -55,6 +55,13 @@ private enum ChatScroll {
     /// indistinguishable from following continuously and costs the main thread
     /// far more than it is worth.
     static let followInterval: TimeInterval = 0.08
+    /// How often the transcript re-sticks to its tail while a reply streams.
+    ///
+    /// Slower than ``followInterval`` on purpose: the paced text view redraws at
+    /// 10 Hz, and a scroll position that is a fifth of a second stale is
+    /// indistinguishable from one that is exact. Every follow re-lays out the
+    /// visible rows, so this is the knob that keeps a long reply smooth.
+    static let streamFollowInterval: TimeInterval = 0.2
 }
 
 /// How far the bottom anchor currently sits from the viewport's top edge.
@@ -218,9 +225,17 @@ struct ChatView: View {
                 }
                 .onAppear { scrollToBottom(proxy: proxy, animated: false) }
                 .onChange(of: model.items.count) { _ in followTail(proxy: proxy) }
-                // A streaming draft changes many times a second: follow without
-                // animating, or the transcript would wobble while it writes.
-                .onChange(of: model.streamingText) { _ in followTail(proxy: proxy, animated: false) }
+                // A streaming draft is not published to this view any more, so the
+                // tail is followed on a slow poll that only exists while a turn is
+                // running. Never animate here: the transcript would wobble.
+                .task(id: model.isStreaming) {
+                    guard model.isStreaming else { return }
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: UInt64(ChatScroll.streamFollowInterval * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        followTail(proxy: proxy, animated: false)
+                    }
+                }
                 .onChange(of: model.isStreaming) { _ in followTail(proxy: proxy) }
                 .onChange(of: model.connectionState) { _ in followTail(proxy: proxy) }
                 .onChange(of: scrollRequests) { _ in followTail(proxy: proxy) }
@@ -239,6 +254,11 @@ struct ChatView: View {
         if model.items.isEmpty {
             if model.isConnecting || model.isSending || !didLoad {
                 loadingRows
+            } else if model.isStreaming {
+                // A turn can be running before its first durable row has landed
+                // (a resync, or a reply that starts while the prompt is still
+                // being acknowledged).
+                liveDraftRow
             } else {
                 emptyConversation
             }
@@ -251,7 +271,16 @@ struct ChatView: View {
                     ChatToolGroupRow(items: items)
                 }
             }
+            liveDraftRow
         }
+    }
+
+    /// The in-flight attempt.
+    ///
+    /// It is a view of its own so that a streamed chunk invalidates one row
+    /// instead of everything above; it draws nothing while no turn is running.
+    private var liveDraftRow: some View {
+        ChatLiveDraftRow(stream: model.stream, showsReasoning: showsReasoning)
     }
 
     /// One line of the transcript.
@@ -1137,6 +1166,84 @@ private struct ChatAssistantMessage: View {
                 Image(systemName: "brain")
                     .font(DshFont.caption)
                 Text(item.streaming ? "思考中…" : "思考过程")
+                    .font(DshFont.caption)
+                Spacer(minLength: 0)
+            }
+            .foregroundColor(DshColor.textTertiary)
+        }
+        .accessibilityLabel("思考过程")
+    }
+}
+
+/// The attempt that is streaming right now, drawn from ``StreamingDraftStore``.
+///
+/// This row is the point of the split: the store is the only thing a chunk
+/// invalidates, so a reply arriving at 10 Hz redraws this view and leaves the
+/// transcript above, the header and the composer untouched. It draws nothing
+/// while no turn is running, which is what makes it safe to mount
+/// unconditionally at the end of the transcript.
+private struct ChatLiveDraftRow: View {
+    @ObservedObject var stream: StreamingDraftStore
+    /// The client-side choice from Settings; the Host still sends reasoning.
+    var showsReasoning: Bool = true
+
+    @State private var reasoningExpanded = false
+
+    var body: some View {
+        Group {
+            if stream.active {
+                VStack(alignment: .leading, spacing: DshSpacing.s) {
+                    if showsReasoning, !stream.reasoning.isEmpty {
+                        reasoningDisclosure
+                    }
+                    if stream.text.isEmpty {
+                        busyLine
+                    } else {
+                        ChatStreamingText(text: stream.text, isStreaming: stream.streaming)
+                    }
+                    if !stream.toolCalls.isEmpty {
+                        ChatToolGroupRow(items: stream.toolCalls)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .contain)
+            }
+        }
+    }
+
+    /// Shown until the first text delta (or the first tool call) arrives.
+    private var busyLine: some View {
+        HStack(spacing: DshSpacing.s) {
+            ProgressView().scaleEffect(0.75)
+            Text(busyLabel)
+                .font(DshFont.footnote)
+                .foregroundColor(DshColor.textSecondary)
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("助手正在生成回复")
+    }
+
+    private var busyLabel: String {
+        if !stream.toolCalls.isEmpty { return "正在使用工具…" }
+        // Reasoning arrives before the answer; saying "准备" while it is visibly
+        // thinking read as if nothing had started.
+        return stream.reasoning.isEmpty ? "正在准备…" : "正在思考…"
+    }
+
+    private var reasoningDisclosure: some View {
+        DisclosureGroup(isExpanded: $reasoningExpanded) {
+            Text(stream.reasoning)
+                .font(DshFont.footnote)
+                .foregroundColor(DshColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, DshSpacing.xs)
+        } label: {
+            HStack(spacing: DshSpacing.xs) {
+                Image(systemName: "brain")
+                    .font(DshFont.caption)
+                Text(stream.streaming ? "思考中…" : "思考过程")
                     .font(DshFont.caption)
                 Spacer(minLength: 0)
             }
