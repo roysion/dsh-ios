@@ -200,6 +200,11 @@ public final class HostSession: ObservableObject, Identifiable {
             let failure = DshError.normalize(error)
             lastError = failure
             state = failure.needsPairing ? .unauthorized : .offline
+            // The supervisor is the only retry path. It was cancelled before this
+            // attempt and never restarted, so one failed manual connect (a
+            // pull-to-refresh during a reconnect, `load()` racing the supervisor)
+            // left the app sitting at "主机离线" until the screen was reopened.
+            startSupervisor()
             throw failure
         }
     }

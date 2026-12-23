@@ -55,11 +55,14 @@ struct AttachmentStrip: View {
             if isEnabled {
                 Button {
                     attachments.removeAll { $0.id == attachment.id }
+                    AttachmentStaging.discard(attachment)
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(DshFont.caption)
                         .foregroundColor(DshColor.textTertiary)
-                        .frame(width: 28, height: 28)
+                        // 44 pt: the HIG minimum, and this is a control people hit
+                        // one-handed while holding the phone.
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("移除附件 \(attachment.name)")
@@ -115,7 +118,7 @@ struct AttachmentPicker: View {
                         .foregroundColor(isEnabled ? DshColor.accent : DshColor.textTertiary)
                 }
             }
-            .frame(width: 36, height: 36)
+            .frame(width: 44, height: 44)
         }
         .disabled(!isEnabled || isLoading)
         .accessibilityLabel("添加图片或文件")
@@ -232,6 +235,33 @@ struct AttachmentPicker: View {
             attachments.append(contentsOf: loaded)
         case .failure(let error):
             onError("选择文件失败：\(error.localizedDescription)")
+        }
+    }
+}
+
+// MARK: - Staging
+
+/// Staged file attachments live in the app's temporary directory, because the
+/// picker's security-scoped URL stops being valid the moment its scope ends. iOS
+/// never reclaims app temp on its own, and nothing used to delete these, so every
+/// file ever sent stayed on disk until the app was removed.
+enum AttachmentStaging {
+    /// Removes the staged copy behind one attachment. Anything outside our temp
+    /// directory is left alone, so a picker URL can be passed safely.
+    static func discard(_ attachment: ChatAttachment) {
+        guard let url = attachment.url,
+              url.path.hasPrefix(FileManager.default.temporaryDirectory.path) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Sweeps leftovers from earlier launches. Only UUID-named entries are ours:
+    /// the staging scheme is `UUID().uuidString` plus the original extension.
+    static func discardAll() {
+        let directory = FileManager.default.temporaryDirectory
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil) else { return }
+        for item in items where UUID(uuidString: item.deletingPathExtension().lastPathComponent) != nil {
+            try? FileManager.default.removeItem(at: item)
         }
     }
 }

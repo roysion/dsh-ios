@@ -332,6 +332,8 @@ public final class HostChatModel: ObservableObject, ChatModel {
     private var eventTask: Task<Void, Never>?
     private var observedGeneration: Int = -1
     private var hasLoaded = false
+    /// How many streamed tool-call rows the current `items` holds for the draft.
+    private var liveDraftToolRows = 0
     private var pendingPromptRequestId: String?
 
     /// Live model attempt: text/reasoning deltas and streamed tool calls.
@@ -414,10 +416,10 @@ public final class HostChatModel: ObservableObject, ChatModel {
     // MARK: Derived
 
     /// The partial assistant text of the live attempt ("" when idle).
-    public var streamingText: String { draft?.text ?? "" }
+    @Published public private(set) var streamingText: String = ""
 
     /// The partial reasoning of the live attempt ("" when idle).
-    public var streamingReasoning: String { draft?.reasoning ?? "" }
+    @Published public private(set) var streamingReasoning: String = ""
 
     public var canSend: Bool { connectionState == .connected && !isSending }
 
@@ -501,6 +503,10 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 applied += 1
                 if applied % 16 == 0 { await Task.yield() }
             }
+            // The loop also ends when the bus finishes (a `disconnect()`): leaving
+            // `eventTask` set made the model permanently deaf, because nothing ever
+            // resubscribed.
+            self?.eventTask = nil
         }
     }
 
@@ -659,21 +665,32 @@ public final class HostChatModel: ObservableObject, ChatModel {
                     if Task.isCancelled { return }
                     let failure = DshError.normalize(error)
                     DiagnosticsLog.shared.record("chat", "follow error \(failure.code)")
-                    if failure.code == DshError.Code.closed || failure.code == DshError.Code.cancelled {
-                        return
-                    }
-                    if failure.retryable || failure.code == DshError.Code.notConnected
-                        || failure.code == DshError.Code.carrierLost {
-                        failures += 1
-                        if failures >= 6 {
-                            self.lastError = failure
-                            return
-                        }
-                    } else {
+                    if failure.code == DshError.Code.cancelled { return }
+                    if failure.needsPairing {
+                        // Nothing this client can do; pairing is the only way back.
                         self.lastError = failure
                         return
                     }
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    if failure.code == DshError.Code.closed {
+                        // A plain disconnect: the outer loop waits for the next
+                        // generation, and this is not a strike against the session.
+                        // Returning here ended the follow for good on every host
+                        // disconnect, leaving a transcript that never updated again.
+                        failures = 0
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        continue
+                    }
+                    failures += 1
+                    self.lastError = failure
+                    if failures >= 6 {
+                        // Keep trying, but slowly. A protocol or endpoint failure
+                        // used to end the loop silently until the user picked
+                        // 重新加载; a slow retry is strictly better than a dead screen.
+                        failures = 5
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    } else {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                    }
                 }
             }
         }
@@ -830,7 +847,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
             assistantRevision = revision
             draft = current
             isStreaming = true
-            rebuildItems()
+            updateLiveDraft()
         case "end":
             assistantRevision = revision
             let outcome = object["outcome"]?.objectValue ?? [:]
@@ -878,6 +895,36 @@ public final class HostChatModel: ObservableObject, ChatModel {
     ///
     /// Deterministic and idempotent: applying the same records twice yields the
     /// same rows because the log is keyed by `seq`.
+    /// Refreshes the trailing draft row in place instead of re-deriving the log.
+    ///
+    /// `rebuildItems()` walks every durable event and rebuilds a `ChatItem` for
+    /// each one. Doing that once per streamed chunk made the main thread Θ(events)
+    /// per token, so a long session froze the screen while the reply streamed —
+    /// the reported "send a message and everything stops responding". A chunk only
+    /// ever changes the last draft row, so mutate that row and leave the rest of
+    /// `items` alone.
+    private func updateLiveDraft() {
+        guard let draft else { return }
+        streamingText = draft.text
+        streamingReasoning = draft.reasoning
+        guard let index = items.lastIndex(where: { $0.id == "draft:\(draft.attemptId)" }) else {
+            // First chunk of an attempt: the row does not exist yet.
+            rebuildItems()
+            return
+        }
+        if draft.toolCalls.count != liveDraftToolRows {
+            // Streamed tool calls add rows of their own; that is rare enough to be
+            // worth a full rebuild.
+            rebuildItems()
+            return
+        }
+        var updated = items
+        updated[index].text = draft.text
+        updated[index].reasoning = draft.reasoning
+        updated[index].streaming = draft.streaming
+        items = updated
+    }
+
     private func rebuildItems() {
         var built: [ChatItem] = []
         var toolRowByCallId: [String: Int] = [:]
@@ -958,6 +1005,9 @@ public final class HostChatModel: ObservableObject, ChatModel {
             }
         }
         items = built
+        streamingText = draft?.text ?? ""
+        streamingReasoning = draft?.reasoning ?? ""
+        liveDraftToolRows = draft?.toolCalls.count ?? 0
     }
 
     private func toolStatus(for event: SessionLogEvent) -> ChatItem.Status {
@@ -1078,7 +1128,11 @@ public final class HostChatModel: ObservableObject, ChatModel {
         guard !trimmed.isEmpty || !attachments.isEmpty else {
             throw DshError(code: DshError.Code.badRequest, message: "a prompt needs text or an attachment")
         }
-        guard !isSending else { return }
+        guard !isSending else {
+            // Returning silently here looked like success to the caller, which had
+            // already cleared the composer: the message was simply lost.
+            throw DshError(code: "send/busy", message: "上一条消息还在发送中，请稍后重试。")
+        }
         isSending = true
         defer { isSending = false }
         DiagnosticsLog.shared.record("chat", "send start chars=\(trimmed.count) attachments=\(attachments.count)")
@@ -1134,10 +1188,16 @@ public final class HostChatModel: ObservableObject, ChatModel {
         for attachment in attachments {
             switch attachment.kind {
             case .image:
-                guard let data = try loadData(for: attachment) else { continue }
+                guard let data = try await Self.readBytes(for: attachment) else { continue }
                 let mediaType = attachment.mediaType ?? "image/jpeg"
                 if data.count <= maxInlineImageBytes {
-                    blocks.append(.image(mediaType: mediaType, base64: data.base64EncodedString()))
+                    // Base64 of a 20 MB image is a ~27 MB string; encoding it on the
+                    // main actor stalled the UI at exactly the moment the user tapped
+                    // send.
+                    let encoded = await Task.detached(priority: .userInitiated) {
+                        data.base64EncodedString()
+                    }.value
+                    blocks.append(.image(mediaType: mediaType, base64: encoded))
                 } else {
                     let receipt = try await session.api.uploadFile(
                         sessionId: sessionId,
@@ -1147,7 +1207,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                     blocks.append(.file(receiptId: receipt.receiptId))
                 }
             case .file:
-                guard let data = try loadData(for: attachment) else { continue }
+                guard let data = try await Self.readBytes(for: attachment) else { continue }
                 let receipt = try await session.api.uploadFile(
                     sessionId: sessionId,
                     name: attachment.name,
@@ -1159,11 +1219,17 @@ public final class HostChatModel: ObservableObject, ChatModel {
         return blocks
     }
 
-    private func loadData(for attachment: ChatAttachment) throws -> Data? {
+    /// Reads an attachment's bytes off the main actor.
+    ///
+    /// `Data(contentsOf:)` on the main thread is a multi-second freeze for a photo
+    /// taken moments earlier, and it ran exactly when the user tapped send.
+    private static func readBytes(for attachment: ChatAttachment) async throws -> Data? {
         if let data = attachment.data { return data }
         guard let url = attachment.url else { return nil }
         do {
-            return try Data(contentsOf: url)
+            return try await Task.detached(priority: .userInitiated) {
+                try Data(contentsOf: url)
+            }.value
         } catch {
             throw DshError(
                 code: "attachment/unreadable",
@@ -1326,6 +1392,8 @@ public final class HostStore: ObservableObject {
 
     private let credentials: any CredentialStoring
     private let defaults: UserDefaults
+    /// Set when the persisted host list failed to decode (see `loadPersistedHosts`).
+    private var hostsUnreadable = false
     private let probe: HostProbe
     private var sessionsByHost: [String: HostSession] = [:]
     private var chatModels: [String: HostChatModel] = [:]
@@ -1354,9 +1422,17 @@ public final class HostStore: ObservableObject {
     // MARK: Persistence
 
     private func loadPersistedHosts() {
-        if let data = defaults.data(forKey: HostStore.hostsDefaultsKey),
-           let decoded = try? JSONDecoder().decode([HostRef].self, from: data) {
-            hosts = HostStore.deduplicated(decoded)
+        if let data = defaults.data(forKey: HostStore.hostsDefaultsKey) {
+            if let decoded = try? JSONDecoder().decode([HostRef].self, from: data) {
+                hosts = HostStore.deduplicated(decoded)
+            } else {
+                // A blob this build cannot read (a truncated write, or a `kind`
+                // from a newer build) used to fall through to an empty list, and
+                // `mergeCredentials` then persisted that emptiness: every host
+                // added by address was lost for good. Keep the bytes untouched.
+                hostsUnreadable = true
+                DiagnosticsLog.shared.record("store", "host list unreadable (\(data.count) bytes); left as is")
+            }
         }
         if let activeId = defaults.string(forKey: HostStore.activeHostDefaultsKey) {
             activeHost = hosts.first { $0.id == activeId }
@@ -1379,7 +1455,9 @@ public final class HostStore: ObservableObject {
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(hosts) {
+        // Never write over a list this launch could not read: that would turn a
+        // recoverable parse failure into permanent data loss.
+        if !hostsUnreadable, let data = try? JSONEncoder().encode(hosts) {
             defaults.set(data, forKey: HostStore.hostsDefaultsKey)
         }
         if let activeHost {
@@ -1484,6 +1562,9 @@ public final class HostStore: ObservableObject {
         dropChatModels(for: host)
         if let index = hosts.firstIndex(where: { $0.id == host.id }) {
             hosts[index] = HostRef(kind: .manual, id: hosts[index].id, name: hosts[index].name)
+            if activeHost?.id == host.id {
+                activeHost = hosts[index]
+            }
         }
         persist()
     }

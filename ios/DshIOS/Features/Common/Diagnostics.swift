@@ -30,6 +30,9 @@ final class DiagnosticsLog: ObservableObject {
 
     @Published private(set) var entries: [DiagnosticsEntry] = []
 
+    /// Last rendered report, keyed by everything that feeds it (see `export`).
+    private var exportCache: (key: String, text: String)?
+
     /// The log is also appended to this file.
     ///
     /// The failures worth diagnosing end in a force-quit (a frozen screen cannot
@@ -99,6 +102,13 @@ final class DiagnosticsLog: ObservableObject {
     /// A copy-pasteable report. `host`/`fingerprint` are optional so the bundle
     /// can be exported even when nothing is connected.
     func export(host: HostRef?, status: HostStatus?, fingerprint: String?, appVersion: String) -> String {
+        // The Settings screen evaluates this several times per body pass (share
+        // item, copy button, log row) and every evaluation redacts the whole ring
+        // buffer with four regexes. Cache on everything that can change the text.
+        let key = "\(entries.count)|\(host?.id ?? "-")|\(appVersion)|\(status?.state.rawValue ?? "-")|\(fingerprint ?? "-")"
+        if let cache = exportCache, cache.key == key {
+            return cache.text
+        }
         var lines: [String] = []
         lines.append("DSH iOS diagnostics")
         lines.append("generated: \(RelativeTime.full(Date()))")
@@ -131,7 +141,9 @@ final class DiagnosticsLog: ObservableObject {
         for entry in entries {
             lines.append("\(formatter.string(from: entry.at)) [\(entry.category)] \(entry.message)")
         }
-        return Self.redact(lines.joined(separator: "\n"))
+        let text = Self.redact(lines.joined(separator: "\n"))
+        exportCache = (key: key, text: text)
+        return text
     }
 
     // MARK: - Redaction

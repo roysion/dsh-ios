@@ -321,6 +321,12 @@ final class EventBus: @unchecked Sendable {
         for continuation in destinations { continuation.yield(event) }
     }
 
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
     func finish() {
         lock.lock()
         if closed {
@@ -387,7 +393,10 @@ public final class EventsStream: @unchecked Sendable {
 
     private let mux: any MuxStreaming
     private let sender: any RpcCalling
-    private let bus = EventBus()
+    /// Replaceable: `close()` finishes the bus permanently, and a reconnect that
+    /// reused the finished one left every subscriber with an already-ended stream
+    /// (so the model never saw `.ready` again).
+    private var bus = EventBus()
     private let logger: (@Sendable (String) -> Void)?
 
     private let lock = NSLock()
@@ -468,6 +477,12 @@ public final class EventsStream: @unchecked Sendable {
     public func open() async throws -> String {
         let waiter = ReadyWaiter()
         lock.lock()
+        if bus.isClosed {
+            // `finish()` cannot be undone, so a generation after a `close()`
+            // (host remove/revoke/re-pair, then reconnect) needs a fresh bus or
+            // every subscriber gets an immediately finished stream.
+            bus = EventBus()
+        }
         pump?.cancel()
         pump = nil
         // A caller still waiting on the previous generation would otherwise wait

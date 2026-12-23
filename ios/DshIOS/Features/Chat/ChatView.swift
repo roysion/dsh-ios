@@ -207,7 +207,10 @@ struct ChatView: View {
                        viewport.size.height > 0,
                        maxY > viewport.size.height + ChatScroll.followSlop {
                         didPinToTail = true
-                        scrollToBottom(proxy: proxy, animated: false)
+                        // Never scroll from inside a layout pass: it re-enters layout.
+                        DispatchQueue.main.async {
+                            scrollToBottom(proxy: proxy, animated: false)
+                        }
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
@@ -800,9 +803,11 @@ struct ChatView: View {
                 if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                     draft = ""
                 }
-                // Drop exactly what went out; anything queued mid-flight stays.
+                // Drop exactly what went out; anything queued mid-flight stays,
+                // and the staged temp file is no longer needed.
                 for attachment in attachments {
                     model.removeAttachment(id: attachment.id)
+                    AttachmentStaging.discard(attachment)
                 }
                 requestPin()
             } catch {

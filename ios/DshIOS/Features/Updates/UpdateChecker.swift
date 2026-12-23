@@ -542,6 +542,11 @@ final class UpdateChecker: ObservableObject {
     @discardableResult
     func check(force: Bool = false, respectingSkip: Bool = true) async -> UpdateRelease? {
         switch phase {
+        case .checking:
+            // A poll is already in flight. Two overlapping requests let the slower
+            // one land last, and a 304/404 arriving after a 200 replaced
+            // `.available` with `.idle`: the "有新版本" card appeared and vanished.
+            return availableRelease
         case .downloading, .ready:
             // A transfer in flight, or a verified file already on disk: polling
             // the feed now would only flicker the banner.

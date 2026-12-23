@@ -208,7 +208,9 @@ struct DshBadge: View {
             .lineLimit(1)
             .padding(.horizontal, DshSpacing.s)
             .padding(.vertical, 3)
-            .foregroundColor(filled ? .white : tone)
+            // White on `systemOrange` is ~2:1 — unreadable. Black on the same
+            // fill is ~8:1, and the accent fill stays above 4.5:1.
+            .foregroundColor(filled ? Color.black.opacity(0.88) : tone)
             .background(filled ? tone : tone.opacity(0.14))
             .clipShape(Capsule())
     }

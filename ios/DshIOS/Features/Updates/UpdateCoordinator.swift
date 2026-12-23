@@ -208,6 +208,14 @@ final class UpdateCoordinator: ObservableObject {
     /// Re-opens the share sheet for the verified file (banner or settings row).
     func share() {
         guard case .ready(let url) = checker.phase else { return }
+        // The verified file lives in Caches, which iOS may purge while the app is
+        // backgrounded; a share sheet pointing at a deleted file fails silently in
+        // AirDrop/SideStore.
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            alertMessage = "安装包已经被系统清理了，重新下载一次即可。"
+            checker.restoreAvailable()
+            return
+        }
         shareItem = ShareItem(url: url, title: release.map { "DshIOS \($0.versionText)" })
     }
 
