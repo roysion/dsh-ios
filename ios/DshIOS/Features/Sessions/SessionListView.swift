@@ -252,6 +252,11 @@ struct SessionListView: View {
                         .font(DshFont.caption)
                 }
                 .buttonStyle(.borderless)
+                // A 13 pt caption label is a ~26 pt tap target; the rows around it
+                // are 44 pt, and the toggle is the only way to see archived
+                // sessions, so it cannot be a small target.
+                .frame(minHeight: DshMetrics.hitTarget)
+                .contentShape(Rectangle())
                 .accessibilityHint(showArchived ? "从列表中隐藏已归档的会话" : "在列表中显示已归档的会话")
             }
         }
