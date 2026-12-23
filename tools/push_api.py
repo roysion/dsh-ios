@@ -11,6 +11,7 @@ Usage
     export GH_TOKEN=github_pat_xxx          # fine-grained token, see below
     python3 tools/push_api.py --repo dsh-ios --dry-run     # show the file list
     python3 tools/push_api.py --repo dsh-ios               # create + commit
+    python3 tools/push_api.py --repo dsh-ios --contents    # per-file commits (no verified email)
     python3 tools/push_api.py --repo dsh-ios --dispatch    # also run ios-ipa.yml
 
 Token scopes (fine-grained, repository access "All repositories" or the target):
@@ -128,16 +129,28 @@ def commit_identity() -> dict:
     return {"author": identity, "committer": dict(identity)}
 
 
+class NoVerifiedEmail(RuntimeError):
+    """The Git data API refused a blob upload: the account has no verified email."""
+
+
+def _blob_or_email_error(owner: str, name: str, relative: str, content: str) -> dict:
+    """Upload one blob; turn GitHub's "verify an email" refusal into a signal."""
+    status, payload = call("POST", f"/repos/{owner}/{name}/git/blobs",
+                           {"content": content, "encoding": "base64"})
+    if status == 403 and isinstance(payload, dict) and "email" in str(payload.get("message", "")):
+        raise NoVerifiedEmail(relative)
+    if status not in (200, 201) or not isinstance(payload, dict):
+        sys.exit(f"blob upload failed for {relative}: HTTP {status} {payload}")
+    return payload
+
+
 def commit_all(owner: str, name: str, files: list[Path], root: Path, message: str) -> str:
     identity = commit_identity()
     tree: list[dict] = []
     for path in files:
         relative = path.relative_to(root).as_posix()
         content = base64.b64encode(path.read_bytes()).decode()
-        status, payload = call("POST", f"/repos/{owner}/{name}/git/blobs",
-                               {"content": content, "encoding": "base64"})
-        if status not in (200, 201) or not isinstance(payload, dict):
-            sys.exit(f"blob upload failed for {relative}: HTTP {status} {payload}")
+        payload = _blob_or_email_error(owner, name, relative, content)
         tree.append({"path": relative, "mode": "100644", "type": "blob", "sha": payload["sha"]})
         print(f"  blob  {relative}")
 
@@ -188,10 +201,7 @@ def commit_subset(owner: str, name: str, files: list[Path], root: Path, message:
     for path in files:
         relative = path.relative_to(root).as_posix()
         content = base64.b64encode(path.read_bytes()).decode()
-        status, payload = call("POST", f"/repos/{owner}/{name}/git/blobs",
-                               {"content": content, "encoding": "base64"})
-        if status not in (200, 201) or not isinstance(payload, dict):
-            sys.exit(f"blob upload failed for {relative}: HTTP {status} {payload}")
+        payload = _blob_or_email_error(owner, name, relative, content)
         tree.append({"path": relative, "mode": "100644", "type": "blob", "sha": payload["sha"]})
         print(f"  blob  {relative}")
 
@@ -211,6 +221,40 @@ def commit_subset(owner: str, name: str, files: list[Path], root: Path, message:
     return sha
 
 
+def commit_contents(owner: str, name: str, files: list[Path], root: Path, message: str) -> str:
+    """Commit file by file through the contents API.
+
+    Fallback for an account whose profile has no verified email: the Git data
+    API then refuses every blob upload while the contents API accepts the same
+    push. One commit per file is the price of that path.
+    """
+    identity = commit_identity()
+    last = ""
+    for path in files:
+        relative = path.relative_to(root).as_posix()
+        status, payload = call("GET", f"/repos/{owner}/{name}/contents/{relative}?ref=main")
+        if status == 200 and isinstance(payload, dict):
+            sha = payload.get("sha")
+        elif status == 404:
+            sha = None
+        else:
+            sys.exit(f"cannot read {relative}: HTTP {status} {payload}")
+        body: dict = {
+            "message": message if len(files) == 1 else f"{message}\n\n{relative}",
+            "content": base64.b64encode(path.read_bytes()).decode(),
+            "branch": "main",
+            **identity,
+        }
+        if sha:
+            body["sha"] = sha
+        status, payload = call("PUT", f"/repos/{owner}/{name}/contents/{relative}", body)
+        if status not in (200, 201) or not isinstance(payload, dict):
+            sys.exit(f"contents commit failed for {relative}: HTTP {status} {payload}")
+        last = payload["commit"]["sha"]
+        print(f"  contents  {relative}")
+    return last
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
@@ -221,6 +265,8 @@ def main() -> None:
     parser.add_argument("--dispatch", action="store_true", help="dispatch the ios-ipa workflow after committing")
     parser.add_argument("--files", default="", help="comma separated repo-relative paths to commit on top of main (default: whole tree)")
     parser.add_argument("--dry-run", action="store_true", help="list files and exit without any network call")
+    parser.add_argument("--contents", action="store_true",
+                        help="commit through the contents API (fallback for an unverified email)")
     args = parser.parse_args()
 
     root = Path(args.root).resolve()
@@ -244,10 +290,19 @@ def main() -> None:
         sys.exit(f"--files entries must exist: {missing}")
     full_name, branch = ensure_repo(args.owner, args.repo, args.description)
     print(f"repository: https://github.com/{full_name} (branch {branch})")
-    if subset:
-        commit = commit_subset(args.owner, args.repo, subset, root, args.message)
+    target = subset or files
+    if args.contents:
+        commit = commit_contents(args.owner, args.repo, target, root, args.message)
     else:
-        commit = commit_all(args.owner, args.repo, files, root, args.message)
+        try:
+            if subset:
+                commit = commit_subset(args.owner, args.repo, subset, root, args.message)
+            else:
+                commit = commit_all(args.owner, args.repo, files, root, args.message)
+        except NoVerifiedEmail:
+            print("the Git data API needs a verified email on the account; "
+                  "retrying through the contents API")
+            commit = commit_contents(args.owner, args.repo, target, root, args.message)
     print(f"commit: https://github.com/{full_name}/commit/{commit}")
 
     if args.dispatch:
