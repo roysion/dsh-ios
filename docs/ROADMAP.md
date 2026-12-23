@@ -451,9 +451,16 @@ Verification: the Linux type-check harness compiles `Core/` plus the update and
 diagnostics code, and all **76 tests pass, 0 failures** after these changes —
 `TranscriptTests` now asserts the new contract (a streamed draft leaves `items`
 empty and lives in `stream`, and the durable message clears it). Every touched
-SwiftUI file was parse-checked with `swiftc -parse`; the real compile of the
-app target happens in `ios-tests.yml` on the macOS runner, which is the gate
-this phase needs before a tag.
+SwiftUI file was parse-checked with `swiftc -parse`; the tree is committed to
+`main` as `8aa655e1` and `c3747c83`. The real compile of the app target
+(`ios-tests.yml`) could not run: six attempts — four `ios-tests.yml` dispatches
+and two `ios-ipa.yml` dispatches — all failed at `startup_failure` before
+reaching any step (no jobs, no logs at all). That is the "job was not acquired
+by Runner of type hosted" condition recorded in Phase 4: a runner acquisition
+failure, not a code failure. **So the SwiftUI surface of this phase is
+type-checked by `swiftc -parse` only and has never been compiled for iOS**;
+that gate must go green before `v0.1.9` is tagged, and this phase deliberately
+did not tag.
 
 Deliberately still open:
 
