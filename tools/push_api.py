@@ -109,7 +109,27 @@ def ensure_repo(owner: str, name: str, description: str) -> tuple[str, str]:
     return payload["full_name"], payload["default_branch"]
 
 
+def commit_identity() -> dict:
+    """The author/committer GitHub accepts without a verified email.
+
+    `POST /git/commits` with no identity falls back to the account's primary
+    email, and a profile without a verified one answers
+    "At least one email address must be verified to do that" — the commit API
+    fails while everything else keeps working. The `<id>+<login>` noreply form
+    is always attributable to the account, so name it explicitly.
+    """
+    status, payload = call("GET", "/user")
+    if status != 200 or not isinstance(payload, dict):
+        sys.exit(f"cannot read the authenticated user: HTTP {status} {payload}")
+    identity = {
+        "name": payload.get("login") or "dsh-ios",
+        "email": f"{payload.get('id')}+{payload.get('login')}@users.noreply.github.com",
+    }
+    return {"author": identity, "committer": dict(identity)}
+
+
 def commit_all(owner: str, name: str, files: list[Path], root: Path, message: str) -> str:
+    identity = commit_identity()
     tree: list[dict] = []
     for path in files:
         relative = path.relative_to(root).as_posix()
@@ -133,7 +153,7 @@ def commit_all(owner: str, name: str, files: list[Path], root: Path, message: st
     if status == 200 and isinstance(payload, dict):
         parent = payload["object"]["sha"]
 
-    body: dict = {"message": message, "tree": tree_sha}
+    body: dict = {"message": message, "tree": tree_sha, **identity}
     if parent:
         body["parents"] = [parent]
     status, payload = call("POST", f"/repos/{owner}/{name}/git/commits", body)
@@ -180,7 +200,8 @@ def commit_subset(owner: str, name: str, files: list[Path], root: Path, message:
     if status not in (200, 201) or not isinstance(payload, dict):
         sys.exit(f"tree creation failed: HTTP {status} {payload}")
     status, payload = call("POST", f"/repos/{owner}/{name}/git/commits",
-                           {"message": message, "tree": payload["sha"], "parents": [parent]})
+                           {"message": message, "tree": payload["sha"], "parents": [parent],
+                            **commit_identity()})
     if status not in (200, 201) or not isinstance(payload, dict):
         sys.exit(f"commit creation failed: HTTP {status} {payload}")
     sha = payload["sha"]
