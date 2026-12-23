@@ -55,6 +55,15 @@ enum DefaultModelPreference {
     }
 }
 
+/// Display preferences both the Settings screen and the chat read.
+///
+/// A reasoning block is the model's own scratchpad: useful while debugging, noise
+/// for a normal conversation, so it is a client-side choice. The Host still sends
+/// it — this only decides whether the app renders it.
+enum ChatDisplayPreference {
+    static let showsReasoningKey = "chat.showsReasoning"
+}
+
 // MARK: - Screen
 
 @MainActor
@@ -65,6 +74,7 @@ struct SettingsView: View {
     @EnvironmentObject private var router: AppRouter
     @Environment(\.dismiss) private var dismiss
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw: String = AppearanceMode.system.rawValue
+    @AppStorage(ChatDisplayPreference.showsReasoningKey) private var showsReasoning = true
 
     // Remote state, loaded together and refreshed as a unit.
     @State private var catalog: ModelCatalog?
@@ -386,6 +396,19 @@ struct SettingsView: View {
             }
             .pickerStyle(.segmented)
             .accessibilityLabel("外观")
+
+            Toggle(isOn: $showsReasoning) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("显示思考过程")
+                        .font(DshFont.body)
+                        .foregroundColor(DshColor.text)
+                    Text("关掉后，助手回复里不再出现可展开的「思考过程」。模型照常思考，只是不显示。")
+                        .font(DshFont.caption)
+                        .foregroundColor(DshColor.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityLabel("显示思考过程")
 
             HStack(alignment: .top, spacing: DshSpacing.s) {
                 Image(systemName: "bell")

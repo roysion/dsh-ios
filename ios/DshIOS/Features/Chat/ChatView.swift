@@ -101,6 +101,10 @@ struct ChatView: View {
     @State private var modelChoiceFailure: String?
     @State private var isRenamingHost = false
     @State private var hostRenameText = ""
+    /// Set once the loaded transcript has been pinned to its tail (see the
+    /// preference handler in `transcript`).
+    @State private var didPinToTail = false
+    @AppStorage(ChatDisplayPreference.showsReasoningKey) private var showsReasoning = true
     @FocusState private var composerFocused: Bool
 
     // MARK: Body
@@ -194,6 +198,17 @@ struct ChatView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .onPreferenceChange(TranscriptBottomEdge.self) { maxY in
                     updateTailState(maxY: maxY, viewportHeight: viewport.size.height)
+                    // `.onAppear`'s scroll runs before the `LazyVStack` has laid
+                    // out a single row, so a long conversation opened at the top
+                    // and looked empty. A preference arrives *after* layout: the
+                    // first time the content is taller than the viewport, pin.
+                    if !didPinToTail,
+                       maxY.isFinite,
+                       viewport.size.height > 0,
+                       maxY > viewport.size.height + ChatScroll.followSlop {
+                        didPinToTail = true
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     jumpToLatestButton(proxy: proxy)
@@ -257,7 +272,7 @@ struct ChatView: View {
         case .user:
             ChatUserBubble(item: item)
         case .assistant:
-            ChatAssistantMessage(item: item)
+            ChatAssistantMessage(item: item, showsReasoning: showsReasoning)
         case .tool:
             ChatToolRow(item: item)
         case .notice:
@@ -995,6 +1010,8 @@ private struct ChatUserBubble: View {
 /// streams), and an "interrupted" badge when the turn was stopped.
 private struct ChatAssistantMessage: View {
     let item: ChatItem
+    /// The client-side choice from Settings; the Host still sends reasoning.
+    var showsReasoning: Bool = true
 
     @State private var reasoningExpanded = false
 
@@ -1012,7 +1029,7 @@ private struct ChatAssistantMessage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DshSpacing.s) {
-            if !item.reasoning.isEmpty {
+            if showsReasoning, !item.reasoning.isEmpty {
                 reasoningDisclosure
             }
 

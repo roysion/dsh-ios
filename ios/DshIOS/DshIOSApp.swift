@@ -142,6 +142,9 @@ struct RootView: View {
             Task { await UpdateCoordinator.shared.checkOnForeground() }
         }
         .task {
+            // Records a frozen main thread to the persisted diagnostics log, so the
+            // report exported after a force-quit says when it stopped answering.
+            MainThreadWatchdog.shared.start()
             guard !didRequestInitialRefresh else { return }
             didRequestInitialRefresh = true
             await store.refreshAll()

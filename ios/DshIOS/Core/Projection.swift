@@ -439,8 +439,13 @@ public final class HostChatModel: ObservableObject, ChatModel {
         guard sessionId == self.sessionId else { return }
         isConnecting = true
         defer { isConnecting = false }
+        // The chat path is where a device freeze was reported, and a frozen screen
+        // cannot export anything: these records are the trail left for the report
+        // exported after the next launch (see `DiagnosticsLog`).
+        DiagnosticsLog.shared.record("chat", "load start")
         await session.connectIfNeeded()
         connectionState = session.state
+        DiagnosticsLog.shared.record("chat", "load connect=\(session.state.rawValue) gen=\(session.generation)")
         if session.state != .connected {
             let failure = session.lastError ?? DshError.notConnected()
             lastError = failure
@@ -453,6 +458,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
         if title == nil, let summary = sessions.first(where: { $0.id == sessionId }) {
             title = summary.title
         }
+        DiagnosticsLog.shared.record("chat", "load sessions=\(sessions.count) follow=opening")
         restartFollow()
     }
 
@@ -629,6 +635,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 let stream = session.openStream(method: SessionApi.sessionFollow, args: args)
                 var receivedSnapshot = false
                 var applied = 0
+                DiagnosticsLog.shared.record("chat", "follow open")
                 do {
                     for try await frame in stream {
                         if Task.isCancelled { return }
@@ -638,6 +645,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                             }
                             receivedSnapshot = true
                             failures = 0
+                            DiagnosticsLog.shared.record("chat", "follow snapshot")
                         }
                         self.apply(followFrame: frame)
                         // Same reason as `$events`: keep the main actor schedulable
@@ -650,6 +658,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 } catch {
                     if Task.isCancelled { return }
                     let failure = DshError.normalize(error)
+                    DiagnosticsLog.shared.record("chat", "follow error \(failure.code)")
                     if failure.code == DshError.Code.closed || failure.code == DshError.Code.cancelled {
                         return
                     }
@@ -732,6 +741,9 @@ public final class HostChatModel: ObservableObject, ChatModel {
             draft = activeDraft
         }
         isStreaming = draft?.streaming ?? false
+        DiagnosticsLog.shared.record(
+            "chat",
+            "snapshot records=\(object["records"]?.arrayValue?.count ?? 0) log=\(log.count) seq=\(cursor)")
         rebuildItems()
     }
 
@@ -773,6 +785,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
         switch object["type"]?.stringValue ?? "" {
         case "start":
             assistantRevision = revision
+            DiagnosticsLog.shared.record("chat", "stream start")
             draft = Draft(
                 attemptId: attemptId,
                 turn: object["turn"]?.intValue ?? 0,
@@ -1068,6 +1081,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
         guard !isSending else { return }
         isSending = true
         defer { isSending = false }
+        DiagnosticsLog.shared.record("chat", "send start chars=\(trimmed.count) attachments=\(attachments.count)")
         do {
             await session.connectIfNeeded()
             connectionState = session.state
@@ -1081,12 +1095,14 @@ public final class HostChatModel: ObservableObject, ChatModel {
             let result = try await session.api.prompt(sessionId: sessionId, content: blocks, mode: .queue)
             pendingPromptRequestId = result.requestId
             lastError = nil
+            DiagnosticsLog.shared.record("chat", "send ok request=\(result.requestId.prefix(8))")
             if !attachments.isEmpty, attachments == self.attachments {
                 self.attachments = []
             }
         } catch {
             let failure = DshError.normalize(error)
             lastError = failure
+            DiagnosticsLog.shared.record("chat", "send failed \(failure.code)")
             throw failure
         }
     }
