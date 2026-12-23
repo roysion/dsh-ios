@@ -378,3 +378,30 @@ Still open from the two audits, deliberately, with the reason:
 - Four settings RPCs share one `do/catch`; one missing endpoint empties the whole
   model section. Swipe actions can overflow a narrow row. Id-less questions from
   the Host share one selection state.
+
+## Phase 10 — Field report 5: collapsed tool calls, a still composer, a real settings screen
+
+| Report | Cause | Fix |
+|---|---|---|
+| "bash 执行过程需要收缩，点击才展开" | the tool card was already collapsed, but its header printed the whole command line as a one-line preview, so a bash call still took a full row of screen before the user asked for anything | the preview moved behind the tap: a collapsed row is now tool name + status + chevron, and the command, arguments and output all appear when expanded |
+| "点输入框会滚动历史，有时候变成空白" | `.onChange(of: composerFocused)` forced a scroll to the tail while the keyboard was animating in; the `LazyVStack` had not re-realised its rows at that point, so the transcript could come back blank | the focus handler is gone — the composer moves with the keyboard on its own and the scroll position stays where the user left it |
+| "左上角放设置按钮，旁边放版本号，点版本号检测升级" | there was no app-wide settings screen; appearance and the reasoning toggle lived inside a *host-scoped* screen, and the version was only visible there | a top-left gear opens the new `GeneralSettingsView` (appearance, 显示思考过程, update, diagnostics, about); the version label next to it **is** the update button and answers in words — 已是最新版本 / 发现新版本 x.y.z / 失败原因 |
+
+Two performance defects from the Phase 9 audit are fixed in the same round:
+
+| Defect | Fix |
+|---|---|
+| `HostStore.status(for:)` reads the credential from the Keychain — synchronous IPC — and the host list calls it twice per row per render, i.e. during every streamed chunk | credentials are cached per origin in memory and the cache is invalidated on pair / revoke / remove |
+| every conversation ever opened kept its whole transcript alive for the life of the process | `chatModels` keeps a working set of 6 (recency-ordered), so a long-lived app no longer grows without bound; a screen that needs an evicted model asks for it again |
+
+Plugin side: `plugin/docs/DETAIL.md` now documents that DSH has no bundle
+auto-update and what "new version" means for each install form (registry, pinned
+commit, `link:` checkout, tarball), which is the question the bundle's own detail
+page should answer.
+
+Still open from the Phase 9 audits (unchanged this round, all recorded above):
+the update checksum gate is skipped when no digest is published (`.ready` should
+carry a `verified` flag); four settings RPCs share one `do/catch`; swipe actions
+can overflow a narrow row; a Host question without an `id` shares one selection
+state; long host names and session titles still truncate at accessibility text
+sizes.
