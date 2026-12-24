@@ -369,7 +369,6 @@ struct ChatView: View {
     }
 
     @ViewBuilder
-    @ViewBuilder
     private func loadOlderMessagesButton(proxy: ScrollViewProxy) -> some View {
         if model.hasMoreHistory {
             // The Host pages the opening snapshot, so a long conversation starts at

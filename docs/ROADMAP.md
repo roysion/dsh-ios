@@ -557,3 +557,70 @@ Still open (2), with the reason each needs a decision rather than a patch:
   iOS 16 has no chunked response reader (`URLSession.bytes` yields one byte at a
   time), so cancelling mid-body would cost far more than the guard saves; as it
   stands the guard bounds what is parsed.
+
+## Phase 14 — Field report 9: one turn on screen, and a keyboard that would not leave
+
+### Why the phone showed nothing but bash
+
+`session/follow` pages its opening snapshot by **messages**, not by events:
+`DEFAULT_MAX_MESSAGES = 50`, counting only `user/message` and `assistant/message`
+that are append-surface (`packages/api/session-controller/src/history.ts:26-27`,
+`132-167`). The agent loop settles one `assistant/message` per model step, so a
+single tool-heavy turn is about fifty messages on its own. Replaying the reported
+session here (`session-53d4c7e6…`, 8615 events at the time) through the same
+paging produced a window of 50 messages with **zero** human prompts and **zero**
+assistant messages carrying text: every row of it was a tool call or a
+`"\n\n"`-only step. The transcript on the phone could only ever be bash.
+
+DSH's own web client does not live with that: it opens with
+`{maxMessages: 500, turnWindow: {minMessages: 50, minTurns: 2}}`
+(`client/sessions/session.ts:55`) so the page cut lands on a turn boundary and the
+newest prompt is always inside it. The client now sends exactly that on
+`session/follow` and on `session/page`.
+
+The second half was the fold. A settled step whose text is `"\n\n"` counts as
+visible to DSH (its `blockIsVisible` lets reasoning count), but DSH draws it inside
+the turn's process run. Here it became a row of its own: an invisible bubble *and*
+a break in the run of tool calls, which is why one turn showed as a stack of
+one-call folds. `ChatRow.process` now folds a turn's tool calls together with those
+reasoning-only steps, and the group's expanded body shows each step's reasoning.
+
+### The keyboard
+
+SwiftUI has no "tap outside to end editing", and the composer owned its
+`@FocusState`, so a tap on the transcript left first responder where it was. The
+transcript now carries a simultaneous `TapGesture` that clears the composer's
+focus; it is attached to the rows and not to the `ScrollView`, because the question
+card's answer field scrolls inside the same view and a global resign would have
+taken the keyboard away from the field the tap had just entered. Resigning the
+responder as well is what reaches that card's field.
+
+### Defects found by the audit that came with it
+
+| Defect | Fix |
+|---|---|
+| the reconnect snapshot's `assistantStream.activeAttempt.stream` is a **compact** stream (`{type:"chunk"}`, `text-chunks`, `reasoning-chunks`, `tool-call-chunks` with `texts`/`args` arrays); the draft only understood plain deltas, so every record was dropped and a reply under way vanished until it committed | `expandedChunks(_:)` mirrors the Host's `expandAssistantStream` |
+| one socket loss arrives twice (the mux fails its sinks, then reports), and only `session-expired` was deduplicated: a transport loss bumped `pendingLosses` twice and the supervisor ran a **second** full reconnect, resyncing every stream | `handleLoss` counts one loss per generation |
+| no keepalive anywhere: a half-open socket (Wi-Fi change, NAT timeout, Host gone without a close frame) left the app "connected" with a transcript that could never update again | a 15 s idle ping with a 10 s pong deadline in `MuxSocket`, failing the socket when the peer stops answering |
+| paging used `log.keys.min()` as its cursor, so a window with no renderable row hid 「载入更早的消息」 along with the history it fetched; `mergeHistory` also refilled `log` with every non-renderable event | a `historyFloor` of seen seqs, and `mergeHistory` keeps the same five types as `applyDurable` |
+| an assistant row was keyed by its event seq, and a retry replaces the row of its step with a different seq — so the row (and the process group it led) changed identity, dropping state and jumping the scroll | keyed by `${turn}:${step}` when the Host sends them |
+| a lone tool call rendered as `.item` and became `.process` when the next call arrived: delete + insert, losing the group's expanded state | both shapes share the `process:` id |
+| loading older pages pushed the text being read down by the height of everything that loaded, and required a tap DSH does not require | the reader's top row is re-anchored after a page, and reaching the top loads it |
+| `api-session/activity` set `running = true`, though the Host sends it for list ordering (a queued prompt counts) | only `updatedAt` is updated; `api-session/status` owns the running bit |
+| 取消 during the checksum pass did nothing: `cancelAfterDownload` was only checked after the transfer, and the card turned "ready" anyway | the flag is checked again after the verify |
+| a `tool/result` rewrites a row in place, so `items.count` never changed and the tail did not follow | `transcriptRevision` bumps on every rebuild and drives the tail |
+
+Still open (kept on purpose, with the reason):
+
+- `rebuildItems()` is still O(transcript) per durable event (plus one
+  `log.keys.sorted()`). The window is bounded now (500 messages ≈ 750 renderable
+  events), a rebuild measures well under a millisecond, and making it incremental
+  is the kind of change that breaks the resync path — not worth it until a real
+  device shows the cost.
+- `startFollow` polls `session.state` every 200 ms while disconnected. At most six
+  cached chats do it, so it is a few wakeups a second during an outage; making it
+  event-driven needs an awaitable on `HostSession`.
+- `session/list` decodes each row through `JSONValue` → `Data` → `JSONDecoder`.
+  Noticeable only with thousands of sessions on the Host.
+- `refresh()` assigns the whole `sessions` array, so an increment that lands during
+  the `await` is overwritten by the older list.
