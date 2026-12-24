@@ -13,12 +13,22 @@ import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { readFileSync } from 'node:fs'
 
-import { handleClientRoute } from './routes.js'
+import { MANAGEMENT_PREFIX, handleClientRoute } from './routes.js'
 import { DeviceStore } from './devices.js'
 import { AccessError, bearerToken, sendError } from './util.js'
 
 /** The one upgrade path a paired app may open. */
 export const UPGRADE_PATH = '/api/remote.mux'
+
+/**
+ * Where a listener keeps the raw sockets it accepted.
+ *
+ * `server.close()` waits for connections that never finished a TLS handshake, and
+ * `closeAllConnections()` only reaches sockets Node already handed to an HTTP
+ * parser — so a client that opened TCP and stopped froze `network/select` forever.
+ * The rebinding code needs the raw set to destroy them.
+ */
+export const RAW_SOCKETS = Symbol('dsh-ios-access.rawSockets')
 
 /** Connection-scoped headers never forwarded in either direction. */
 const HOP_BY_HOP = new Set([
@@ -114,6 +124,16 @@ async function dispatch(app, req, res, url) {
     await handleClientRoute(app, req, res, url)
     return
   }
+  // The management API never belongs on this listener. Forwarding it put the
+  // plugin's own owner Cookie on the request, so the Host's loopback+owner gate
+  // answered it: a paired phone could open a pairing token, list or revoke every
+  // device, or rebind the listener to an origin it controls. Answering 404 keeps
+  // the surface where it belongs — the Host webserver, for a loopback owner.
+  if (url.pathname === MANAGEMENT_PREFIX || url.pathname.startsWith(`${MANAGEMENT_PREFIX}/`)) {
+    app.logger.warn(`ios-access: refused ${req.method ?? 'GET'} ${url.pathname} from a paired device`)
+    sendError(res, 404, 'NOT_FOUND', 'unknown route')
+    return
+  }
   const caller = authenticate(app, req.headers)
   void app.store.touch(caller.deviceId, req.socket.remoteAddress).catch((error) => {
     app.logger.warn('ios-access: cannot refresh device lastSeenAt', error)
@@ -150,6 +170,8 @@ async function proxyHttp(app, req, res, url) {
   if (body !== undefined) headers['content-length'] = String(body.length)
   let retried = false
   let settled = false
+  /** The upstream request currently in flight, so the deadline can cancel it. */
+  let inFlight
   const finish = () => {
     settled = true
     clearTimeout(timer)
@@ -157,13 +179,18 @@ async function proxyHttp(app, req, res, url) {
   const timer = setTimeout(() => {
     if (settled) return
     settled = true
-    req.destroy()
+    // Answer first, destroy second. `req.destroy()` alone left the response
+    // unwritable, so the app saw a connection reset instead of the 504 the contract
+    // documents — and the upstream request was never cancelled at all.
     sendError(res, 504, 'UPSTREAM_TIMEOUT', `the upstream did not answer within ${String(app.config.requestTimeoutMs)} ms`)
+    inFlight?.destroy()
+    req.destroy()
   }, app.config.requestTimeoutMs)
   timer.unref?.()
 
   const attempt = () => {
     const upstream = app.upstream.createRequest({ method: req.method ?? 'GET', path, headers })
+    inFlight = upstream
     let received = 0
     upstream.once('response', (response) => {
       if (settled) {
@@ -279,6 +306,12 @@ function respondFailure(app, res, error) {
  */
 async function dispatchUpgrade(app, req, socket, head) {
   const url = new URL(req.url ?? '/', 'http://ios.invalid')
+  // Attach the error handler before anything can `await`: an app that resets the
+  // connection while the upstream cookie is being fetched used to emit on a socket
+  // with no 'error' listener, and Node turns that into an uncaught exception — the
+  // Host's boot layer treats an uncaught exception as fatal and exits the whole
+  // process (a phone losing Wi-Fi killed DSH).
+  socket.on('error', () => { socket.destroy() })
   if (!isAllowedUpgrade(url.pathname)) {
     // A reason in the body: the client cannot see why an upgrade was refused
     // otherwise, and "UPGRADE_NOT_ALLOWED" is the one refusal a retry cannot fix.
@@ -314,14 +347,19 @@ async function dispatchUpgrade(app, req, socket, head) {
     socket.end(`HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${String(Buffer.byteLength(body))}\r\n\r\n${body}`)
     return
   }
+  // Tracked from here, not after the upstream request: a socket that closed during
+  // `ensureCookie()` missed its own 'close' event and stayed in the set forever,
+  // and once enough of them piled up the size check above answered 503 to every
+  // real upgrade.
+  if (socket.destroyed) return
+  app.connections.add(socket)
+  socket.once('close', () => { app.connections.delete(socket) })
   const headers = filterRequestHeaders(req.headers, cookie)
   // Forward the app's own key so the upstream's `Sec-WebSocket-Accept` matches
   // what the app expects; the 101 headers are then relayed verbatim.
   headers.connection = 'Upgrade'
   headers.upgrade = 'websocket'
   const upstream = app.upstream.createRequest({ method: 'GET', path: `${url.pathname}${url.search}`, headers })
-  app.connections.add(socket)
-  socket.once('close', () => { app.connections.delete(socket) })
   upstream.once('upgrade', (response, upstreamSocket, upstreamHead) => {
     const lines = [`HTTP/1.1 ${String(response.statusCode)} ${response.statusMessage ?? 'Switching Protocols'}`]
     for (let i = 0; i < response.rawHeaders.length; i += 2) {
@@ -395,5 +433,11 @@ export function createListener(app) {
     })
   })
   server.on('clientError', (_error, socket) => { socket.destroy() })
+  const rawSockets = new Set()
+  server[RAW_SOCKETS] = rawSockets
+  server.on('connection', (socket) => {
+    rawSockets.add(socket)
+    socket.once('close', () => { rawSockets.delete(socket) })
+  })
   return server
 }

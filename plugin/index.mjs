@@ -26,7 +26,7 @@ import { DeviceStore } from './lib/devices.js'
 import { createNetworkController, createTrustedHostsAdapter, loadSettings } from './lib/netcontrol.js'
 import { PairingWindow } from './lib/pairing.js'
 import { FixedWindowLimiter } from './lib/ratelimit.js'
-import { createListener } from './lib/proxy.js'
+import { RAW_SOCKETS, createListener } from './lib/proxy.js'
 import { MANAGEMENT_PREFIX, handleManagement } from './lib/routes.js'
 import { SessionRegistry } from './lib/sessions.js'
 import { UpstreamClient } from './lib/upstream.js'
@@ -107,9 +107,10 @@ export async function createRuntime({ ctx, config, logger, upstreamOrigin, netwo
  * @param {import('node:http').Server} server - unlistened server.
  * @param {string} host - concrete address literal.
  * @param {number} port - port; 0 asks the OS for one.
+ * @param {any} [logger] - diagnostics sink for errors a listening server raises later.
  * @returns {Promise<{host: string, port: number}>} the bound endpoint.
  */
-function bind(server, host, port) {
+function bind(server, host, port, logger) {
   return new Promise((resolve, reject) => {
     const onError = (error) => {
       server.off('error', onError)
@@ -118,6 +119,11 @@ function bind(server, host, port) {
     server.once('error', onError)
     server.listen(port, host, () => {
       server.off('error', onError)
+      // A listening server keeps raising errors — an accept failure such as EMFILE is
+      // routine under load — and with no handler Node turns one into an uncaught
+      // exception, which the Host's boot layer answers by exiting the process. The
+      // Host's own webserver re-arms a handler after listen for exactly this reason.
+      server.on('error', (error) => { logger?.warn?.('ios-access: listener error', error) })
       const address = server.address()
       resolve({
         host,
@@ -128,7 +134,7 @@ function bind(server, host, port) {
 }
 
 /**
- * Close one listener, destroying upgraded sockets it does not reach itself.
+ * Close one listener, destroying every socket it accepted.
  * @param {any} app - plugin runtime state.
  * @param {import('node:http').Server} server - listening server.
  * @returns {Promise<void>} resolves once the socket is closed.
@@ -136,7 +142,21 @@ function bind(server, host, port) {
 function closeListener(app, server) {
   return new Promise((resolve) => {
     for (const socket of app.connections) socket.destroy()
-    server.close(() => { resolve(undefined) })
+    // Raw sockets include connections that never completed a TLS handshake, which
+    // `close()` waits for and `closeAllConnections()` cannot see.
+    const raw = server[RAW_SOCKETS] ?? new Set()
+    for (const socket of raw) socket.destroy()
+    // A client that never finishes its handshake could still hold the accept queue;
+    // never let a rebind hang on it.
+    const deadline = setTimeout(() => {
+      for (const socket of raw) socket.destroy()
+      resolve(undefined)
+    }, 5_000)
+    deadline.unref?.()
+    server.close(() => {
+      clearTimeout(deadline)
+      resolve(undefined)
+    })
     server.closeAllConnections?.()
   })
 }
@@ -160,7 +180,7 @@ export function createListenerManager(app, config, logger) {
   const startOne = async (profile, port) => {
     const server = createListener(app)
     try {
-      const bound = await bind(server, profile.bindAddress, port)
+      const bound = await bind(server, profile.bindAddress, port, logger)
       return { profile, host: bound.host, port: bound.port, server }
     } catch (error) {
       try {

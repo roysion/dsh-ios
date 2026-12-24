@@ -239,7 +239,7 @@ export class DeviceStore {
    */
   async touch(deviceId, address) {
     const record = this.devices.get(deviceId)
-    if (record === undefined) return
+    if (record === undefined || record.revokedAt !== undefined) return
     const now = Date.now()
     record.lastSeenAt = now
     if (address !== undefined && record.address !== address) record.address = address
@@ -247,6 +247,13 @@ export class DeviceStore {
     if (now - persisted < LAST_SEEN_THROTTLE_MS) return
     this.persistedSeen.set(deviceId, now)
     await this.#persist(record)
+    // A revoke (or reset) that landed while the atomic rename was in flight must not
+    // be undone by it: the record is gone from the store, so its file must go too.
+    // Otherwise the revoked device came back usable on the next start.
+    if (this.devices.get(deviceId) !== record) {
+      this.persistedSeen.delete(deviceId)
+      await this.#remove(join(this.dir, `${deviceId}.json`)).catch(() => {})
+    }
   }
 
   /**
