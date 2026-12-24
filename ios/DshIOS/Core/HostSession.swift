@@ -371,14 +371,15 @@ public final class HostSession: ObservableObject, Identifiable {
 
     private func handleLoss(_ error: DshError) {
         guard state != .idle else { return }
-        lastError = error
         // One socket loss arrives twice: the mux fails its sinks (which includes
-        // `$events`) and then reports the loss itself. The second report used to bump
-        // `pendingLosses` again, and when it landed just after the supervisor had
-        // reset the counter the freshly ready generation was torn down and reconnected
-        // for nothing (a second full resync of every stream).
-        if error.code == DshError.Code.sessionExpired, lastLossGeneration != generation {
-            lastLossGeneration = generation
+        // `$events`) and then reports the loss itself. Both reports belong to the same
+        // generation and a generation is torn down exactly once, so only the first may
+        // count — counting both made the supervisor run a second full reconnect and
+        // resync every stream for a socket it was already replacing.
+        guard lastLossGeneration != generation else { return }
+        lastLossGeneration = generation
+        lastError = error
+        if error.code == DshError.Code.sessionExpired {
             // A refused upgrade may be a revoked device rather than a restarted Host.
             // Asking the renew endpoint is the only way to tell, and the supervisor
             // would otherwise reconnect forever.
@@ -401,11 +402,7 @@ public final class HostSession: ObservableObject, Identifiable {
         if state == .connected || state == .connecting {
             state = .reconnecting
         }
-        // Deduplicate the mux+`$events` pair per generation; a later, genuine loss in
-        // the same generation still counts because the supervisor zeroes the counter.
-        if !(error.code == DshError.Code.sessionExpired && pendingLosses > 0) {
-            pendingLosses += 1
-        }
+        pendingLosses += 1
         resumeLossWaiters()
     }
 
@@ -522,11 +519,12 @@ public final class HostSession: ObservableObject, Identifiable {
         case "api-session/activity":
             guard let sessionId = args.first?.stringValue else { return }
             let updated = args.count > 1 ? args[1].doubleValue : nil
-            if let index = sessions.firstIndex(where: { $0.id == sessionId }) {
-                if let updated {
-                    sessions[index].updatedAt = Date(timeIntervalSince1970: updated / 1000)
-                }
-                sessions[index].running = true
+            // Activity only means "a user-authored message advanced this row's list
+            // position" — the agent may well be idle (a queued prompt). The running
+            // bit is `api-session/status`'s to report; setting it here painted a
+            // spinner on sessions that were doing nothing.
+            if let updated, let index = sessions.firstIndex(where: { $0.id == sessionId }) {
+                sessions[index].updatedAt = Date(timeIntervalSince1970: updated / 1000)
             }
         case "api-session/error":
             guard let sessionId = args.first?.stringValue else { return }

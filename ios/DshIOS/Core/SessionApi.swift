@@ -824,17 +824,29 @@ public final class SessionApi: @unchecked Sendable {
 
     /// `session/page`: durable events strictly before `beforeSeq`, or the tail
     /// page ending exactly at `throughSeq`.
+    ///
+    /// `turnWindow` lets the Host cut the page on a turn boundary instead of in
+    /// the middle of one: without it a page of `maxMessages` messages can be a
+    /// single tool-heavy turn, which is a slice of the conversation rather than
+    /// part of it.
     public func page(
         sessionId: String,
         throughSeq: Int,
         beforeSeq: Int? = nil,
-        maxMessages: Int? = nil
+        maxMessages: Int? = nil,
+        turnWindow: (minMessages: Int, minTurns: Int)? = nil
     ) async throws -> SessionPage {
         let request = JSONValue.object(compact: [
             ("address", SessionApi.sessionAddress(sessionId)),
             ("throughSeq", .number(Double(throughSeq))),
             ("beforeSeq", beforeSeq.map { JSONValue.number(Double($0)) }),
             ("maxMessages", maxMessages.map { JSONValue.number(Double($0)) }),
+            ("turnWindow", turnWindow.map { window in
+                JSONValue.object([
+                    "minMessages": .number(Double(window.minMessages)),
+                    "minTurns": .number(Double(window.minTurns)),
+                ])
+            }),
         ])
         let value = try await call(SessionApi.sessionPage, ["request": request])
         let records = value.array("records") ?? []

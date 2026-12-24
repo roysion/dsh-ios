@@ -6,6 +6,9 @@
 // gymnastics — the screens stay readable and the compiler has little to infer.
 
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Relative time
 
@@ -766,5 +769,23 @@ struct SwipeActionsRow<Content: View>: View {
             isOpen = false
             offset = 0
         }
+    }
+}
+
+// MARK: - Keyboard
+
+/// Ends editing wherever it is happening.
+///
+/// SwiftUI has no built-in "tap outside to dismiss": the composer's field keeps
+/// first responder after a tap on the transcript, so the keyboard stayed up over
+/// exactly the rows the tap was meant to reveal. Resigning the first responder is
+/// what the field itself does when its focus clears, and it works without the
+/// tapping view knowing which `@FocusState` owns the field.
+enum DshKeyboard {
+    static func dismiss() {
+        #if canImport(UIKit)
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
     }
 }

@@ -215,26 +215,47 @@ public struct ChatItem: Identifiable, Equatable, Sendable {
 /// once per `items` rebuild and the view just iterates the result.
 public enum ChatRow: Identifiable, Equatable {
     case item(ChatItem)
-    /// Consecutive tool calls, folded into one row.
-    case tools([ChatItem])
+    /// A turn's process run: its tool calls plus the settled steps that carry no
+    /// answer text. DSH draws both inside one folded process group.
+    case process([ChatItem])
 
     public var id: String {
         switch self {
         case .item(let item):
-            return item.id
+            // A lone tool call draws as a plain row but keeps the process group's
+            // identity: the next call of the same run turns it into a group, and an id
+            // change would delete and re-insert the row — losing the expanded state
+            // and jumping the reader's scroll position.
+            return item.role == .tool ? "process:" + item.id : item.id
         // Keyed by the first call so the row (and its expanded state) survives the
         // group growing while the turn streams.
-        case .tools(let items):
-            return "tools:" + (items.first?.id ?? "-")
+        case .process(let items):
+            return "process:" + (items.first?.id ?? "-")
         }
     }
 
-    /// Folds runs of consecutive `.tool` items into one row.
+    /// Whether one item belongs to the turn's process run instead of the
+    /// conversation itself.
+    ///
+    /// A tool call never is a row of its own. Neither is a settled step that
+    /// carries only reasoning: its text is the `"\n\n"` separator DSH writes
+    /// around a tool batch, so drawing it as a bubble painted a blank row, and —
+    /// because it sat *between* the tool calls — it also split one turn's run into
+    /// a fold per step. That is why the phone showed a column of nearly empty
+    /// rows and several "1 个工具调用" folds where the desktop shows one process
+    /// line per turn.
+    static func isProcess(_ item: ChatItem) -> Bool {
+        if item.role == .tool { return true }
+        return item.role == .assistant
+            && item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Folds runs of consecutive process items into one row.
     ///
     /// A run belongs to one turn: DSH folds the work of a turn into one process
     /// group (its agent loop runs one model step per tool batch, so the tool rows of
     /// one turn arrive separated only by assistant rows that carry no visible text —
-    /// and those are already dropped above).
+    /// and those are process items too).
     /// @param items - the transcript in order.
     /// @returns the rows to render.
     public static func group(_ items: [ChatItem]) -> [ChatRow] {
@@ -243,12 +264,18 @@ public enum ChatRow: Identifiable, Equatable {
         var pendingTurn: Int?
         func flush() {
             guard !pending.isEmpty else { return }
-            rows.append(pending.count == 1 ? .item(pending[0]) : .tools(pending))
+            // One lone tool call stays a plain row; a lone reasoning-only step
+            // still needs the group, or it would render as an empty bubble.
+            if pending.count == 1, pending[0].role == .tool {
+                rows.append(.item(pending[0]))
+            } else {
+                rows.append(.process(pending))
+            }
             pending.removeAll(keepingCapacity: true)
             pendingTurn = nil
         }
         for item in items {
-            if item.role == .tool {
+            if Self.isProcess(item) {
                 if let turn = item.turn, let open = pendingTurn, turn != open {
                     flush()
                 }
@@ -445,11 +472,18 @@ public final class HostChatModel: ObservableObject, ChatModel {
     @Published public private(set) var items: [ChatItem]
     /// ``items`` folded into renderable rows (see ``ChatRow/group(_:)``).
     @Published public private(set) var rows: [ChatRow]
+    /// Bumped whenever the transcript is rebuilt, including an in-place change.
+    ///
+    /// `rows` is too heavy to compare for change detection (it holds the whole
+    /// conversation), and `items.count` misses the common in-place update — a
+    /// `tool/result` rewriting a row's height without adding one — so the tail
+    /// follower never ran for it.
+    @Published public private(set) var transcriptRevision = 0
     /// Whether the Host holds messages older than the window this client has.
     ///
-    /// `session/follow` pages its opening snapshot (50 messages by default) and
-    /// says so with `hasMore`; ignoring that flag made every conversation longer
-    /// than 50 messages look like it simply started there.
+    /// `session/follow` pages its opening snapshot and says so with `hasMore`;
+    /// ignoring that flag made every conversation longer than one page look like
+    /// it simply started there.
     @Published public private(set) var hasMoreHistory = false
     @Published public private(set) var isLoadingHistory = false
     @Published public private(set) var pendingApprovals: [ApprovalRequest]
@@ -475,6 +509,13 @@ public final class HostChatModel: ObservableObject, ChatModel {
 
     private var log: [Int: SessionLogEvent] = [:]
     private var cursor: Int = -1
+    /// The lowest `seq` this client has *seen*, rendered or not.
+    ///
+    /// Paging back asks for the events before this, not before `log.keys.min()`:
+    /// the opening window can contain no renderable row at all (a run of tool and
+    /// step events), and keying the cursor off the rows made 「载入更早的消息」 vanish
+    /// with the history it was meant to fetch.
+    private var historyFloor: Int = .max
     private var draft: Draft?
     private var assistantRevision: Int?
     private var approvalsByEvent: [String: ApprovalRequest] = [:]
@@ -652,27 +693,45 @@ public final class HostChatModel: ObservableObject, ChatModel {
 
     // MARK: Older history
 
-    /// How many messages one `session/page` asks for.
-    static let historyPageSize = 50
+    /// How many messages one `session/follow` opening or `session/page` asks for.
+    ///
+    /// The same window DSH's own web client uses (`HISTORY_PAGE_OPTIONS` in
+    /// `session-controller`): up to 500 messages, but never fewer than two whole
+    /// turns. A bare 50-message tail is not a conversation — one tool-heavy turn
+    /// settles about fifty `assistant/message` records on its own (every model step
+    /// of a tool batch is one), so the page held nothing but the *current* turn's
+    /// tool calls: the phone opened on a wall of bash with no prompt and no answer
+    /// above it. The turn window makes the cut land on a turn boundary, so the
+    /// newest human prompt is always inside the page.
+    static let historyPageSize = 500
+    /// Messages a page must hold before a turn boundary may end it.
+    static let historyMinMessages = 50
+    /// Turns a page must span before a turn boundary may end it.
+    static let historyMinTurns = 2
 
     /// Loads one page of messages older than the oldest one held.
     ///
-    /// `session/follow` opens on the *tail* of the conversation (50 messages by
-    /// default) and reports `hasMore`; the rest comes from `session/page` and is
-    /// merged by `seq` into the same log, which keeps it idempotent against a resync.
+    /// `session/follow` opens on the *tail* of the conversation and reports
+    /// `hasMore`; the rest comes from `session/page` and is merged by `seq` into the
+    /// same log, which keeps it idempotent against a resync.
     public func loadOlderMessages() async throws {
         guard hasMoreHistory, !isLoadingHistory else { return }
-        guard let oldest = log.keys.min() else {
+        guard historyFloor != .max else {
+            // Nothing to page from: a window with no events at all means the Host
+            // has nothing either (an empty session), so stop offering the button.
             hasMoreHistory = false
             return
         }
+        let oldest = historyFloor
         isLoadingHistory = true
         defer { isLoadingHistory = false }
         do {
             let page = try await session.api.page(
                 sessionId: sessionId,
                 throughSeq: oldest - 1,
-                maxMessages: HostChatModel.historyPageSize)
+                maxMessages: HostChatModel.historyPageSize,
+                turnWindow: (minMessages: HostChatModel.historyMinMessages,
+                             minTurns: HostChatModel.historyMinTurns))
             mergeHistory(page.events, hasMore: page.hasMore)
         } catch {
             let failure = DshError.normalize(error)
@@ -688,6 +747,10 @@ public final class HostChatModel: ObservableObject, ChatModel {
         var added = 0
         for raw in events {
             guard let event = SessionLogEvent(json: raw) else { continue }
+            historyFloor = min(historyFloor, event.seq)
+            // Same rule as `applyDurable`: paging must not refill the log with the
+            // step/todo/attempt events the transcript never draws.
+            guard Self.affectsTranscript(event.type) else { continue }
             if log[event.seq] == nil { added += 1 }
             log[event.seq] = event
         }
@@ -827,6 +890,25 @@ public final class HostChatModel: ObservableObject, ChatModel {
 
     // MARK: `session/follow`
 
+    /// The `session/follow` request body.
+    ///
+    /// The page window travels with the opening: without it the Host answers with
+    /// its default tail (50 messages), which on a tool-heavy turn is the current
+    /// turn alone.
+    /// @param target - the session to follow.
+    /// @returns the `request` members.
+    static func followRequest(_ target: String) -> [String: JSONValue] {
+        [
+            "address": SessionApi.sessionAddress(target),
+            "assistantStream": .bool(true),
+            "maxMessages": .number(Double(historyPageSize)),
+            "turnWindow": .object([
+                "minMessages": .number(Double(historyMinMessages)),
+                "minTurns": .number(Double(historyMinTurns)),
+            ]),
+        ]
+    }
+
     private func restartFollow() {
         followTask?.cancel()
         followTask = nil
@@ -845,10 +927,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                     try? await Task.sleep(nanoseconds: 200_000_000)
                     continue
                 }
-                let args: [String: JSONValue] = ["request": .object([
-                    "address": SessionApi.sessionAddress(target),
-                    "assistantStream": .bool(true),
-                ])]
+                let args: [String: JSONValue] = ["request": .object(Self.followRequest(target))]
                 let stream = session.openStream(method: SessionApi.sessionFollow, args: args)
                 var receivedSnapshot = false
                 var applied = 0
@@ -932,10 +1011,12 @@ public final class HostChatModel: ObservableObject, ChatModel {
         let isResync = cursor >= 0
         if !isResync {
             log.removeAll()
+            historyFloor = .max
             draft = nil
         }
         for record in object["records"]?.arrayValue ?? [] {
             guard let raw = record["event"], let event = SessionLogEvent(json: raw) else { continue }
+            historyFloor = min(historyFloor, event.seq)
             // Same rule as `applyDurable`: only the types that become rows are kept.
             guard Self.affectsTranscript(event.type) else { continue }
             log[event.seq] = event
@@ -970,9 +1051,17 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 reasoning: "",
                 streaming: true,
                 toolCalls: [])
-            for rawChunk in active["stream"]?.arrayValue ?? [] {
-                guard let chunk = rawChunk.objectValue else { continue }
-                activeDraft.apply(chunk: chunk)
+            // `stream` is a *compact* detached stream (the Host's
+            // `AssistantStreamAccumulator.snapshot()`): plain `{type:"chunk",…}`
+            // records plus run-length ones (`text-chunks` / `reasoning-chunks` /
+            // `tool-call-chunks`) that carry `texts`/`args` arrays. Feeding those
+            // straight to `apply(chunk:)` matched no case and threw the whole
+            // in-flight reply away, so a reconnect showed an empty streaming row until
+            // the attempt committed — DSH expands them first.
+            for record in active["stream"]?.arrayValue ?? [] {
+                for chunk in Self.expandedChunks(record) {
+                    activeDraft.apply(chunk: chunk)
+                }
             }
             draft = activeDraft
         } else {
@@ -989,8 +1078,55 @@ public final class HostChatModel: ObservableObject, ChatModel {
         rebuildItems()
     }
 
+    /// Expands one compact assistant-stream record into the chunks
+    /// ``Draft/apply(chunk:)`` understands.
+    ///
+    /// Mirrors the Host's `expandAssistantStream`: a `chunk` record passes through,
+    /// a run-length record becomes one delta per member with the same block index.
+    /// Timestamps are dropped on purpose — the draft only needs the text.
+    /// @param record - one element of `assistantStream.activeAttempt.stream`.
+    /// @returns the chunk dictionaries, in order.
+    static func expandedChunks(_ record: JSONValue) -> [[String: JSONValue]] {
+        guard let object = record.objectValue, let type = object["type"]?.stringValue else { return [] }
+        var chunks: [[String: JSONValue]] = []
+        switch type {
+        case "chunk":
+            if let chunk = object["chunk"]?.objectValue { chunks.append(chunk) }
+        case "text-chunks", "reasoning-chunks":
+            let delta = type == "text-chunks" ? "text-delta" : "reasoning-delta"
+            let index = object["index"]?.intValue ?? 0
+            for text in object["texts"]?.arrayValue ?? [] {
+                guard let text = text.stringValue, !text.isEmpty else { continue }
+                chunks.append([
+                    "type": .string(delta),
+                    "index": .number(Double(index)),
+                    "text": .string(text),
+                ])
+            }
+        case "tool-call-chunks":
+            let index = object["index"]?.intValue ?? 0
+            let identifier = object["id"]?.stringValue ?? ""
+            let name = object["name"]?.stringValue ?? ""
+            for args in object["args"]?.arrayValue ?? [] {
+                guard let args = args.stringValue else { continue }
+                var chunk: [String: JSONValue] = [
+                    "type": .string("tool-call-delta"),
+                    "index": .number(Double(index)),
+                    "id": .string(identifier),
+                    "argumentsDelta": .string(args),
+                ]
+                if !name.isEmpty { chunk["name"] = .string(name) }
+                chunks.append(chunk)
+            }
+        default:
+            break
+        }
+        return chunks
+    }
+
     private func applyDurable(_ raw: JSONValue) {
         guard let event = SessionLogEvent(json: raw) else { return }
+        historyFloor = min(historyFloor, event.seq)
         // Only events that become rows are kept. The Host sends every session event
         // (`step/start`, `step/end`, `todo/*`, `assistant/attempt`, `system/*` …);
         // storing them all grew the log without ever changing what is drawn, and each
@@ -1252,6 +1388,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
         // re-evaluates for reasons that have nothing to do with the transcript
         // (keystrokes, focus, scroll state).
         rows = ChatRow.group(built)
+        transcriptRevision &+= 1
         // The live attempt never lives in `items`; it goes to its own observable.
         publishDraft()
     }
@@ -1326,7 +1463,12 @@ public final class HostChatModel: ObservableObject, ChatModel {
         let source = message["source"]?.objectValue ?? [:]
         let text = Self.text(from: content)
         return ChatItem(
-            id: "a\(event.seq)",
+            // Keyed by DSH's `${turn}:${step}` identity when the Host sends one. A
+            // retried attempt *replaces* the row of its step, so an id derived from
+            // the event seq changed identity on every retry — which dropped the row's
+            // scroll identity and, when that row led a process group, rebuilt the
+            // whole group.
+            id: Self.assistantId(event),
             role: .assistant,
             seq: event.seq,
             turn: event.data.int("turn"),
@@ -1337,6 +1479,16 @@ public final class HostChatModel: ObservableObject, ChatModel {
             streaming: false,
             interrupted: event.data.bool("interrupted") ?? false,
             isFinalAnswer: source["kind"]?.stringValue == "model" && !text.isEmpty)
+    }
+
+    /// The stable id of one settled assistant step.
+    /// @param event - the `assistant/message` event.
+    /// @returns `${turn}:${step}` when the Host sent both, else the event seq.
+    private static func assistantId(_ event: SessionLogEvent) -> String {
+        if let turn = event.data.int("turn"), let step = event.data.int("step") {
+            return "a\(turn):\(step)"
+        }
+        return "a\(event.seq)"
     }
 
     /// Whether a settled assistant message has anything to draw.

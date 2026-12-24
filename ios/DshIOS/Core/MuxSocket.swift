@@ -161,6 +161,10 @@ public protocol MuxStreaming: AnyObject, Sendable {
 public final class MuxSocket: MuxStreaming, @unchecked Sendable {
     /// The only WebSocket route the plugin proxies (CONTRACT §2).
     public static let muxPath = "/api/remote.mux"
+    /// Seconds of inbound silence before a keepalive ping is sent.
+    static let pingInterval: Double = 15
+    /// How long a ping may go unanswered before the socket is declared dead.
+    static let pongDeadline: Double = 10
 
     public let origin: URL
     public let auth: any DeviceAuth
@@ -182,6 +186,15 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
     /// fired, the supervisor reconnected, and the transcript stopped updating for
     /// good. A chain from an older socket is dropped instead of awaited.
     private var sendChainSocket: URLSessionWebSocketTask?
+    /// Keepalive ping loop for the current socket.
+    ///
+    /// A half-open socket never reports an error: the Wi-Fi changed, the NAT entry
+    /// expired, or the Host went away without a close frame, and `receive()` simply
+    /// never returns. Without a ping the app stayed "connected" forever with a
+    /// transcript that could not update again — only killing it helped.
+    private var livenessTask: Task<Void, Never>?
+    /// Epoch seconds of the last inbound frame or answered ping.
+    private var lastHeardAt: Double = 0
     private var sinks: [String: AsyncThrowingStream<JSONValue, Error>.Continuation] = [:]
     private var closed = false
 
@@ -256,6 +269,8 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         closed = false
         receiveTask?.cancel()
         receiveTask = nil
+        livenessTask?.cancel()
+        livenessTask = nil
         lock.unlock()
         stale?.cancel(with: .goingAway, reason: nil)
 
@@ -270,6 +285,7 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         lock.unlock()
         task.resume()
         startReceiveLoop(task)
+        startLiveness(task)
         logger?("mux: connecting \(url.absoluteString)")
     }
 
@@ -282,6 +298,8 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         sinks = [:]
         receiveTask?.cancel()
         receiveTask = nil
+        livenessTask?.cancel()
+        livenessTask = nil
         sendChain?.cancel()
         sendChain = nil
         lock.unlock()
@@ -361,7 +379,56 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         }
     }
 
+    // MARK: Liveness
+
+    /// Pings an idle socket and fails it when the peer stops answering.
+    /// @param task - the socket this loop belongs to.
+    private func startLiveness(_ task: URLSessionWebSocketTask) {
+        livenessTask?.cancel()
+        lastHeardAt = Date().timeIntervalSince1970
+        livenessTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(MuxSocket.pingInterval * 1_000_000_000))
+                if Task.isCancelled { return }
+                guard let self else { return }
+                // Only an idle socket is probed: a busy one already proves itself
+                // with every frame, and a ping on top of that is wasted traffic.
+                let idle = Date().timeIntervalSince1970 - self.lastHeardAt
+                if idle < MuxSocket.pingInterval { continue }
+                if let failure = await self.ping(task) {
+                    self.handleSocketFailure(task, error: failure)
+                    return
+                }
+                self.lastHeardAt = Date().timeIntervalSince1970
+            }
+        }
+    }
+
+    /// Sends one ping and waits for its pong, bounded by ``pongDeadline``.
+    /// @param task - the socket to ping.
+    /// @returns the failure when the peer did not answer, else `nil`.
+    private func ping(_ task: URLSessionWebSocketTask) async -> DshError? {
+        await withCheckedContinuation { continuation in
+            let once = MuxOnce()
+            task.sendPing { error in
+                once.run {
+                    continuation.resume(returning: error.map { DshError.normalize($0) })
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + MuxSocket.pongDeadline) {
+                once.run {
+                    continuation.resume(returning: DshError(
+                        code: DshError.Code.offline,
+                        message: "mux keepalive: no pong within \(Int(MuxSocket.pongDeadline)) s"))
+                }
+            }
+        }
+    }
+
     private func handleText(_ text: String) {
+        // Anything inbound — a frame, a stream end, even one this build cannot
+        // parse — proves the peer is still there.
+        lastHeardAt = Date().timeIntervalSince1970
         guard let json = try? JSONValue.decode(from: text) else {
             // One unrecognised frame used to tear the whole socket down. A proxy
             // in front of the Host can inject a plain-text notice, and a newer
@@ -419,6 +486,8 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         if isCurrent {
             webSocket = nil
             receiveTask = nil
+            livenessTask?.cancel()
+            livenessTask = nil
         }
         let pending = isCurrent ? sinks : [:]
         if isCurrent { sinks = [:] }
@@ -496,5 +565,25 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         _ = sink
         guard cancelled, usable else { return }
         enqueue(.cancel(streamId: streamId))
+    }
+}
+
+/// Runs a continuation body at most once.
+///
+/// A keepalive ping races two callbacks — the pong and the deadline — and
+/// resuming a `CheckedContinuation` twice is a crash, so the winner is elected
+/// behind a lock.
+private final class MuxOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+
+    /// Runs `body` only for the first caller.
+    /// @param body - the work, typically a continuation resume.
+    func run(_ body: () -> Void) {
+        lock.lock()
+        let first = !finished
+        finished = true
+        lock.unlock()
+        if first { body() }
     }
 }

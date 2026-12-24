@@ -273,7 +273,7 @@ final class TranscriptTests: XCTestCase {
 
         XCTAssertEqual(model.items.filter { $0.role == .tool }.count, 3)
         XCTAssertEqual(model.rows.count, 2, "one user row plus one folded run")
-        guard case .tools(let group)? = model.rows.last else {
+        guard case .process(let group)? = model.rows.last else {
             return XCTFail("three bash calls in one turn must fold into one row")
         }
         XCTAssertEqual(group.count, 3)
@@ -293,10 +293,10 @@ final class TranscriptTests: XCTestCase {
         // Two turns, each with a pair of calls: the user message between them breaks
         // the run the same way a visible reply does.
         XCTAssertEqual(model.rows.count, 4)
-        if case .tools(let first) = model.rows[1] { XCTAssertEqual(first.count, 2) } else {
+        if case .process(let first) = model.rows[1] { XCTAssertEqual(first.count, 2) } else {
             XCTFail("turn 1's calls fold together")
         }
-        if case .tools(let second) = model.rows[3] { XCTAssertEqual(second.count, 2) } else {
+        if case .process(let second) = model.rows[3] { XCTAssertEqual(second.count, 2) } else {
             XCTFail("turn 2's calls fold together")
         }
     }
@@ -311,12 +311,124 @@ final class TranscriptTests: XCTestCase {
 
         XCTAssertEqual(model.items.filter { $0.role == .tool }.count, 3)
         XCTAssertEqual(model.rows.count, 2, "one user row plus one folded tool row")
-        guard case .tools(let group)? = model.rows.last else {
+        guard case .process(let group)? = model.rows.last else {
             return XCTFail("a run of tool calls must fold into one row")
         }
         XCTAssertEqual(group.count, 3)
         XCTAssertEqual(group.map(\.toolName), ["bash", "bash", "bash"])
         XCTAssertEqual(group.map(\.toolStatus), [.succeeded, .succeeded, .succeeded])
+    }
+
+    /// The field report: the phone showed a wall of bash and nothing else.
+    ///
+    /// Two things conspired. The Host's opening page is counted in *messages*, and
+    /// every model step of a tool batch settles one, so a single heavy turn can fill
+    /// a whole page and leave the prompt outside it. And those steps settle with a
+    /// blank `"\n\n"` text plus reasoning — rows the fold did not own, so each drew
+    /// an invisible bubble and split the run into one fold per step.
+    func testAToolHeavyTurnKeepsItsPromptAndFoldsIntoOneRun() {
+        let model = makeModel()
+        var events: [JSONValue] = [userMessage(seq: 0, text: "查一下")]
+        var seq = 1
+        for step in 1...30 {
+            events.append(durableEvent(seq: seq, type: "assistant/message", data: .object([
+                "turn": .number(1),
+                "step": .number(Double(step)),
+                "message": .object(["content": .array([
+                    .object(["type": .string("reasoning"), "text": .string("第 \(step) 步的思考")]),
+                    .object(["type": .string("text"), "text": .string("\n\n")]),
+                    .object(["type": .string("tool-call"), "id": .string("c\(step)"), "name": .string("bash")]),
+                ])]),
+            ])))
+            events += toolPair(seq: seq + 1, callId: "c\(step)", turn: 1, step: step)
+            seq += 3
+        }
+        model.apply(followFrame: snapshot(cursor: seq, events: events))
+
+        XCTAssertEqual(model.rows.count, 2, "the prompt plus one process run")
+        guard case .item(let prompt) = model.rows[0] else {
+            return XCTFail("the human prompt must stay a row of its own")
+        }
+        XCTAssertEqual(prompt.role, .user)
+        guard case .process(let run)? = model.rows.last else {
+            return XCTFail("a tool-heavy turn is one folded run")
+        }
+        XCTAssertEqual(run.filter { $0.role == .tool }.count, 30)
+        XCTAssertEqual(run.filter { $0.role == .assistant }.count, 30, "reasoning-only steps ride inside the run")
+        XCTAssertEqual(Set(run.map { $0.turn ?? -1 }), [1])
+    }
+
+    /// The page window is part of the request, not a Host default to live with.
+    func testFollowRequestAsksForWholeTurns() {
+        let request = HostChatModel.followRequest("abc")
+        XCTAssertEqual(request["maxMessages"]?.intValue, 500)
+        let window = request["turnWindow"]?.objectValue ?? [:]
+        XCTAssertEqual(window["minMessages"]?.intValue, 50)
+        XCTAssertEqual(window["minTurns"]?.intValue, 2)
+        XCTAssertTrue(
+            (window["minMessages"]?.intValue ?? 0) <= (request["maxMessages"]?.intValue ?? 0),
+            "the Host rejects a window whose minimum exceeds the page")
+        XCTAssertEqual(request["assistantStream"]?.boolValue, true)
+        XCTAssertEqual(request["address"], SessionApi.sessionAddress("abc"))
+    }
+
+    /// A reconnect opening sends the in-flight attempt as a *compact* stream.
+    ///
+    /// The Host does not send the original deltas: it sends run-length records
+    /// (`reasoning-chunks`/`text-chunks`/`tool-call-chunks`) that only its own
+    /// `expandAssistantStream` turns back into deltas. Feeding the records straight
+    /// to the draft matched no case, so after a reconnect the reply under way was
+    /// invisible until it committed.
+    func testAReconnectSnapshotRestoresTheCompactStream() {
+        let model = makeModel()
+        model.apply(followFrame: snapshot(cursor: 0, events: []))
+        model.apply(followFrame: .object([
+            "type": .string("snapshot"),
+            "cursor": .number(5),
+            "records": .array([]),
+            "assistantStream": .object([
+                "revision": .number(7),
+                "activeAttempt": .object([
+                    "attemptId": .string("attempt-1"),
+                    "startedAfterSeq": .number(5),
+                    "turn": .number(1),
+                    "step": .number(1),
+                    "nextIndex": .number(3),
+                    "stream": .array([
+                        .object([
+                            "type": .string("reasoning-chunks"),
+                            "time0": .number(1),
+                            "index": .number(0),
+                            "dt": .array([]),
+                            "texts": .array([.string("先想"), .string("一下")]),
+                        ]),
+                        .object([
+                            "type": .string("text-chunks"),
+                            "time0": .number(2),
+                            "index": .number(1),
+                            "dt": .array([]),
+                            "texts": .array([.string("正在"), .string("执行")]),
+                        ]),
+                        .object([
+                            "type": .string("tool-call-chunks"),
+                            "time0": .number(3),
+                            "index": .number(2),
+                            "dt": .array([]),
+                            "id": .string("call-1"),
+                            "name": .string("bash"),
+                            "args": .array([.string(#"{"command":"#), .string(#""ls"}"#)]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]))
+
+        XCTAssertEqual(model.stream.text, "正在执行")
+        XCTAssertEqual(model.stream.reasoning, "先想一下")
+        XCTAssertEqual(model.stream.toolCalls.count, 1)
+        XCTAssertEqual(model.stream.toolCalls.first?.toolName, "bash")
+        XCTAssertEqual(model.stream.toolCalls.first?.toolArguments, #"{"command":"ls"}"#)
+        XCTAssertTrue(model.stream.active)
     }
 
     func testACommittedToolCallLeavesTheDraft() {

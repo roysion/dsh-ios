@@ -185,6 +185,16 @@ final class UpdateCoordinator: ObservableObject {
             // checksum be verified and the share sheet opened.
             checker.markDownloading(downloader.progress)
             try await checker.verifyDownloadedAsset(at: url, release: release)
+            if cancelAfterDownload {
+                // 取消 can land during the checksum pass (seconds, for a 2 MB IPA):
+                // the button looked dead because nothing checked again after the
+                // verify, and the card turned into "ready" the user had asked to stop.
+                cancelAfterDownload = false
+                UpdateFileStore.discard(url)
+                checker.restoreAvailable()
+                DiagnosticsLog.shared.record("updates", "cancel honoured after verify")
+                return
+            }
             checker.markReady(at: url)
             shareItem = ShareItem(url: url, title: "DshIOS \(release.versionText)")
         } catch {

@@ -121,6 +121,12 @@ struct ChatView: View {
     /// Set once the loaded transcript has been pinned to its tail (see the
     /// preference handler in `transcript`).
     @State private var didPinToTail = false
+    /// Owned here, not by the composer, so a tap on the transcript can clear it.
+    ///
+    /// A `@FocusState` the composer owns cannot be reached from the transcript; the
+    /// UIKit-side resign alone left it `true`, and the field re-took focus the next
+    /// time its surrounding stack was rebuilt (adding an attachment was enough).
+    @FocusState private var composerFocused: Bool
     @AppStorage(ChatDisplayPreference.showsReasoningKey) private var showsReasoning = true
 
     // MARK: Body
@@ -181,6 +187,7 @@ struct ChatView: View {
             ChatComposer(
                 model: model,
                 screenFailure: $screenFailure,
+                focused: $composerFocused,
                 onRetryScreen: { retryScreen() },
                 onShowModelPicker: { openModelPicker() },
                 onSent: { requestPin() })
@@ -194,7 +201,7 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: DshSpacing.m) {
-                        loadOlderMessagesButton
+                        loadOlderMessagesButton(proxy: proxy)
                         connectionBanner
                         transcriptBody
                         if !model.todos.isEmpty {
@@ -241,7 +248,7 @@ struct ChatView: View {
                     jumpToLatestButton(proxy: proxy)
                 }
                 .onAppear { scrollToBottom(proxy: proxy, animated: false) }
-                .onChange(of: model.items.count) { _ in followTail(proxy: proxy) }
+                .onChange(of: model.transcriptRevision) { _ in followTail(proxy: proxy) }
                 // A streaming draft is not published to this view any more, so the
                 // tail is followed on a slow poll that only exists while a turn is
                 // running. Never animate here: the transcript would wobble.
@@ -266,32 +273,41 @@ struct ChatView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder
     private var transcriptBody: some View {
-        if model.items.isEmpty {
-            if model.isConnecting || model.isSending || !didLoad {
-                loadingRows
-            } else if model.isStreaming {
-                // A turn can be running before its first durable row has landed
-                // (a resync, or a reply that starts while the prompt is still
-                // being acknowledged).
-                liveDraftRow
-            } else {
-                emptyConversation
-            }
-        } else {
-            // `model.rows` is the transcript already folded into rows by the
-            // model, so this body pass does no per-item work at all.
-            ForEach(model.rows) { chatRow in
-                switch chatRow {
-                case .item(let item):
-                    row(for: item)
-                case .tools(let items):
-                    ChatToolGroupRow(items: items)
+        Group {
+            if model.items.isEmpty {
+                if model.isConnecting || model.isSending || !didLoad {
+                    loadingRows
+                } else if model.isStreaming {
+                    // A turn can be running before its first durable row has landed
+                    // (a resync, or a reply that starts while the prompt is still
+                    // being acknowledged).
+                    liveDraftRow
+                } else {
+                    emptyConversation
                 }
+            } else {
+                // `model.rows` is the transcript already folded into rows by the
+                // model, so this body pass does no per-item work at all.
+                ForEach(model.rows) { chatRow in
+                    switch chatRow {
+                    case .item(let item):
+                        row(for: item)
+                    case .process(let items):
+                        ChatProcessGroupRow(items: items)
+                    }
+                }
+                liveDraftRow
             }
-            liveDraftRow
         }
+        // A tap on a message ends editing. It lives here rather than on the
+        // `ScrollView` because the question card's own answer field scrolls inside
+        // the same view: resigning globally there took the keyboard away from the
+        // field the tap had just put it in.
+        .simultaneousGesture(TapGesture().onEnded {
+            composerFocused = false
+            DshKeyboard.dismiss()
+        })
     }
 
     /// The in-flight attempt.
@@ -353,16 +369,13 @@ struct ChatView: View {
     }
 
     @ViewBuilder
-    private var loadOlderMessagesButton: some View {
+    @ViewBuilder
+    private func loadOlderMessagesButton(proxy: ScrollViewProxy) -> some View {
         if model.hasMoreHistory {
             // The Host pages the opening snapshot, so a long conversation starts at
             // its tail and the rest is asked for on demand.
             Button {
-                Task {
-                    // A failure lands in `model.lastError`, which the composer's
-                    // banner already shows.
-                    try? await model.loadOlderMessages()
-                }
+                loadOlderMessages(proxy: proxy)
             } label: {
                 HStack(spacing: DshSpacing.xs) {
                     if model.isLoadingHistory {
@@ -380,8 +393,32 @@ struct ChatView: View {
             }
             .buttonStyle(.plain)
             .disabled(model.isLoadingHistory)
+            // DSH loads the previous page as the reader reaches the top; requiring a
+            // tap meant the history they scrolled up for stayed out of reach. The row
+            // only exists while there is more, so this fires once per top edge.
+            .task { loadOlderMessages(proxy: proxy) }
             .accessibilityLabel("载入更早的消息")
             .accessibilityHint("向主机询问这个会话更早的记录")
+        }
+    }
+
+    /// Asks for one older page and keeps the reader where they were.
+    ///
+    /// The page is inserted *above* the window and a `ScrollView` keeps its offset,
+    /// so without re-anchoring the text being read jumps down by the height of
+    /// everything that just loaded.
+    /// @param proxy - the transcript's scroll proxy.
+    private func loadOlderMessages(proxy: ScrollViewProxy) {
+        guard model.hasMoreHistory, !model.isLoadingHistory else { return }
+        let anchor = model.rows.first?.id
+        // Only when the reader is looking at history: while the tail is followed,
+        // pinning to the newest row is the correct behaviour.
+        let keepPlace = didPinToTail && userScrolledUp
+        Task {
+            // A failure lands in `model.lastError`, which the composer's banner shows.
+            try? await model.loadOlderMessages()
+            guard keepPlace, let anchor else { return }
+            DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) }
         }
     }
 
@@ -785,6 +822,8 @@ private struct ChatComposer: View {
     /// rename). It shares the banner with this view's own send failure, so the
     /// user still sees one message at a time.
     @Binding var screenFailure: DshError?
+    /// The screen owns focus so a tap on the transcript can drop the keyboard.
+    var focused: FocusState<Bool>.Binding
     var onRetryScreen: () -> Void
     var onShowModelPicker: () -> Void
     var onSent: () -> Void
@@ -793,7 +832,6 @@ private struct ChatComposer: View {
     @State private var sendFailure: DshError?
     @State private var attachmentFailure: String?
     @State private var isSubmitting = false
-    @FocusState private var focused: Bool
 
     private var canSubmit: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty
@@ -870,7 +908,7 @@ private struct ChatComposer: View {
             TextField("给主机发消息…", text: $draft, axis: .vertical)
                 .font(DshFont.body)
                 .lineLimit(1...6)
-                .focused($focused)
+                .focused(focused)
                 .textFieldStyle(.plain)
                 .padding(.horizontal, DshSpacing.m)
                 .padding(.vertical, 9)
@@ -1277,7 +1315,7 @@ private struct ChatLiveDraftRow: View {
                         ChatStreamingText(text: stream.text, isStreaming: stream.streaming)
                     }
                     if !stream.toolCalls.isEmpty {
-                        ChatToolGroupRow(items: stream.toolCalls)
+                        ChatProcessGroupRow(items: stream.toolCalls)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1334,13 +1372,21 @@ private struct ChatLiveDraftRow: View {
 /// Collapsed it is a single line — how many calls, which tools, how they ended.
 /// Tapping it opens every call with its command and output, because "a dozen bash
 /// commands" is one step of the agent's work, not a dozen messages to scroll past.
-private struct ChatToolGroupRow: View {
+/// One turn's process run: its tool calls, and the settled steps that carried
+/// only reasoning.
+///
+/// DSH keeps both inside a single folded group per turn. Folding only the tool
+/// rows left the reasoning-only steps in between as empty bubbles and split one
+/// turn into a fold per model step.
+private struct ChatProcessGroupRow: View {
     let items: [ChatItem]
 
     @State private var expanded = false
 
+    private var toolItems: [ChatItem] { items.filter { $0.role == .tool } }
+
     private var busyCount: Int {
-        items.filter { item in
+        toolItems.filter { item in
             guard let status = item.toolStatus else { return true }
             switch status {
             case .streaming, .running, .awaitingApproval: return true
@@ -1349,14 +1395,14 @@ private struct ChatToolGroupRow: View {
         }.count
     }
 
-    private var failedCount: Int { items.filter { $0.toolStatus == .failed }.count }
-    private var awaitingCount: Int { items.filter { $0.toolStatus == .awaitingApproval }.count }
+    private var failedCount: Int { toolItems.filter { $0.toolStatus == .failed }.count }
+    private var awaitingCount: Int { toolItems.filter { $0.toolStatus == .awaitingApproval }.count }
 
     /// "bash ×4 · read ×2" — tool names in first-seen order.
     private var toolSummary: String {
         var order: [String] = []
         var counts: [String: Int] = [:]
-        for item in items {
+        for item in toolItems {
             let name = item.toolName.flatMap { $0.isEmpty ? nil : $0 } ?? "工具"
             if counts[name] == nil { order.append(name) }
             counts[name, default: 0] += 1
@@ -1364,6 +1410,12 @@ private struct ChatToolGroupRow: View {
         return order
             .map { name in counts[name] == 1 ? name : "\(name) ×\(counts[name] ?? 1)" }
             .joined(separator: " · ")
+    }
+
+    /// A run with no tool call at all is pure reasoning ("思考过程").
+    private var title: String {
+        if toolItems.isEmpty { return "思考过程" }
+        return toolItems.count == 1 ? "1 个工具调用" : "\(toolItems.count) 个工具调用"
     }
 
     private var statusLabel: String {
@@ -1390,13 +1442,17 @@ private struct ChatToolGroupRow: View {
                 header
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(items.count) 个工具调用，\(toolSummary)，\(statusLabel)")
-            .accessibilityHint(expanded ? "收起" : "展开每一次调用")
+            .accessibilityLabel(toolItems.isEmpty ? "思考过程，\(statusLabel)" : "\(title)，\(toolSummary)，\(statusLabel)")
+            .accessibilityHint(expanded ? "收起" : "展开这一步的过程")
 
             if expanded {
                 VStack(alignment: .leading, spacing: DshSpacing.xs) {
                     ForEach(items) { item in
-                        ChatToolRow(item: item, startsExpanded: true)
+                        if item.role == .tool {
+                            ChatToolRow(item: item, startsExpanded: true)
+                        } else {
+                            ChatProcessStepRow(item: item)
+                        }
                     }
                 }
             }
@@ -1416,14 +1472,16 @@ private struct ChatToolGroupRow: View {
         HStack(alignment: .firstTextBaseline, spacing: DshSpacing.s) {
             statusIcon
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(items.count) 个工具调用")
+                Text(title)
                     .font(DshFont.monoCallout)
                     .foregroundColor(DshColor.text)
-                Text(toolSummary)
-                    .font(DshFont.caption)
-                    .foregroundColor(DshColor.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                if !toolItems.isEmpty {
+                    Text(toolSummary)
+                        .font(DshFont.caption)
+                        .foregroundColor(DshColor.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
             Spacer(minLength: 0)
             Text(statusLabel)
@@ -1449,6 +1507,48 @@ private struct ChatToolGroupRow: View {
                 .font(DshFont.caption)
                 .foregroundColor(DshColor.success)
         }
+    }
+}
+
+/// One settled step inside an opened process run.
+///
+/// These steps carry no answer text of their own (that is why they are process
+/// items at all), so what is left to show is the reasoning: the phone used to
+/// draw them as empty bubbles instead.
+private struct ChatProcessStepRow: View {
+    let item: ChatItem
+
+    private var body_: String {
+        let reasoning = item.reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reasoning.isEmpty { return reasoning }
+        return item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.xs) {
+            HStack(spacing: DshSpacing.xs) {
+                Image(systemName: "brain")
+                    .font(DshFont.caption)
+                Text(item.step.map { "第 \($0) 步 · 思考过程" } ?? "思考过程")
+                    .font(DshFont.caption)
+                Spacer(minLength: 0)
+            }
+            .foregroundColor(DshColor.textTertiary)
+            if body_.isEmpty {
+                Text("这一步没有留下可展开的内容。")
+                    .font(DshFont.footnote)
+                    .foregroundColor(DshColor.textTertiary)
+            } else {
+                Text(body_)
+                    .font(DshFont.footnote)
+                    .foregroundColor(DshColor.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.vertical, DshSpacing.xs)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("思考过程")
     }
 }
 
