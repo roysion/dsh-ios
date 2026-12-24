@@ -742,3 +742,34 @@ device, auth limiter, boot bind), `plugin-v0.2.3` (management API off the device
 TLS rebind hang, revoke resurrection, 504 delivery, connection leak) and `plugin-v0.2.4` (502 before the 101,
 `upstream mux closed` logging). Every plugin release is published as a **pre-release** so `releases/latest` keeps
 answering with the app — see Phase 14's addendum.
+
+## Phase 16 — Field report 11: the file picker that picked nothing
+
+The "+" menu offered 「从文件选择」, the system picker opened, the reader selected a
+document and tapped 打开 — and the composer stayed empty. No chip, no error, nothing
+to report.
+
+The picker was `.fileImporter(isPresented:)` driven by a **`Menu` action**. SwiftUI
+tears a menu's view hierarchy down the instant its action runs, and the modifier
+that owns the completion closure goes with it. UIKit had already presented the
+document picker, so it still appeared and still returned a URL — to a closure that
+no longer existed. (The photo path was unaffected because `PhotosPicker` is itself
+a view inside the menu, not a presentation requested from its action.)
+
+`AttachmentPicker` now uses a `confirmationDialog` for the two choices and presents
+a `UIDocumentPickerViewController` through a small representable
+(`Features/Chat/DocumentPicker.swift`) whose coordinator owns the delegate, so the
+callback lives exactly as long as the sheet. Both presentations are requested one
+runloop turn after the dialog action, because iOS 16 drops a sheet asked for while
+a dialog is still dismissing.
+
+Two things came with it:
+
+- staging — copying the picked documents into the app's temp directory under a UUID
+  name — moved **off the main actor**. A document picker can hand over hundreds of
+  megabytes, and the copy used to block the main thread.
+- the picker's cancel callback clears the sheet flag, so backing out no longer
+  leaves an empty sheet on screen.
+
+Verification: `swiftc -parse` clean on both files, the 93-check suite still passes,
+and the native picker is what the next build's device test exercises.

@@ -81,32 +81,21 @@ struct AttachmentStrip: View {
     }
 }
 
-/// The composer's "+" button: a menu with Photos and Files, doing the loading.
+/// The composer's "+" button: a chooser for Photos and Files, doing the loading.
 struct AttachmentPicker: View {
     @Binding var attachments: [ChatAttachment]
     var isEnabled: Bool = true
     var onError: (String) -> Void = { _ in }
 
     @State private var photoSelection: [PhotosPickerItem] = []
+    @State private var showsChooser = false
+    @State private var showsPhotos = false
     @State private var isImportingFile = false
     @State private var isLoading = false
 
     var body: some View {
-        Menu {
-            PhotosPicker(
-                selection: $photoSelection,
-                maxSelectionCount: 8,
-                matching: .images,
-                photoLibrary: .shared()
-            ) {
-                Label("从照片选择", systemImage: "photo.on.rectangle")
-            }
-
-            Button {
-                isImportingFile = true
-            } label: {
-                Label("从文件选择", systemImage: "folder")
-            }
+        Button {
+            showsChooser = true
         } label: {
             ZStack {
                 if isLoading {
@@ -122,17 +111,40 @@ struct AttachmentPicker: View {
         }
         .disabled(!isEnabled || isLoading)
         .accessibilityLabel("添加图片或文件")
+        // A confirmation dialog, not a `Menu`: a menu's view is torn down the instant
+        // its action runs, and both pickers need a presentation that outlives it. That
+        // is why 「从文件选择」 opened the picker but the callback never fired.
+        .confirmationDialog("添加附件", isPresented: $showsChooser, titleVisibility: .hidden) {
+            Button("从照片选择") { presentAfterDismiss { showsPhotos = true } }
+            Button("从文件选择") { presentAfterDismiss { isImportingFile = true } }
+            Button("取消", role: .cancel) {}
+        }
+        .photosPicker(
+            isPresented: $showsPhotos,
+            selection: $photoSelection,
+            maxSelectionCount: 8,
+            matching: .images)
+        .sheet(isPresented: $isImportingFile) {
+            DocumentPicker(
+                onPick: { urls in
+                    isImportingFile = false
+                    handlePickedFiles(urls)
+                },
+                onCancel: { isImportingFile = false })
+        }
         .onChange(of: photoSelection) { items in
             guard !items.isEmpty else { return }
             loadPhotos(items)
         }
-        .fileImporter(
-            isPresented: $isImportingFile,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            handleFileImport(result)
-        }
+    }
+
+    /// Runs a presentation request one runloop turn after the dialog's action.
+    ///
+    /// The dialog is still dismissing when its action closure runs, and iOS 16 drops
+    /// a sheet — or the photo picker — requested in that instant.
+    /// @param open - the state change that presents something.
+    private func presentAfterDismiss(_ open: @escaping () -> Void) {
+        DispatchQueue.main.async(execute: open)
     }
 
     // MARK: Photos
@@ -194,48 +206,64 @@ struct AttachmentPicker: View {
 
     // MARK: Files
 
-    private func handleFileImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            var loaded: [ChatAttachment] = []
-            for url in urls {
-                let didAccess = url.startAccessingSecurityScopedResource()
-                defer {
-                    if didAccess {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                }
-                do {
-                    // Copy into our own temp directory: the security-scoped URL
-                    // stops being valid as soon as the picker's scope ends, and
-                    // the core may upload it later.
-                    let destination = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(UUID().uuidString)
-                        .appendingPathExtension(url.pathExtension.isEmpty ? "bin" : url.pathExtension)
-                    try FileManager.default.copyItem(at: url, to: destination)
+    /// Stages the picked documents and appends them to the composer.
+    /// @param urls - the documents the picker returned.
+    @MainActor
+    private func handlePickedFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        isLoading = true
+        Task {
+            // Staging runs off the main actor: a picker can hand over hundreds of
+            // megabytes, and copying that inline is a freeze the reader can see.
+            let staged = await Task.detached(priority: .userInitiated) {
+                Self.stageDocuments(urls)
+            }.value
+            attachments.append(contentsOf: staged.attachments)
+            if let failure = staged.failure { onError(failure) }
+            isLoading = false
+        }
+    }
 
-                    let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? Int) ?? 0
-                    let type = UTType(filenameExtension: url.pathExtension)
-
-                    loaded.append(
-                        ChatAttachment(
-                            id: UUID().uuidString,
-                            kind: .file,
-                            name: url.lastPathComponent,
-                            mediaType: type?.preferredMIMEType,
-                            byteCount: size,
-                            data: nil,
-                            url: destination
-                        )
+    /// Copies the picked documents into the app's temporary directory.
+    ///
+    /// The picker hands over copies inside the app container, but they are renamed
+    /// to a UUID so ``AttachmentStaging/discardAll()`` recognises its own leftovers
+    /// and nothing else.
+    /// @param urls - the picked document URLs.
+    /// @returns the staged attachments, plus a message for the first failure.
+    nonisolated static func stageDocuments(_ urls: [URL]) -> (attachments: [ChatAttachment], failure: String?) {
+        var staged: [ChatAttachment] = []
+        var failure: String?
+        for url in urls {
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let destination = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString)
+                    .appendingPathExtension(url.pathExtension.isEmpty ? "bin" : url.pathExtension)
+                try FileManager.default.copyItem(at: url, to: destination)
+                let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? Int) ?? 0
+                let type = UTType(filenameExtension: url.pathExtension)
+                staged.append(
+                    ChatAttachment(
+                        id: UUID().uuidString,
+                        kind: .file,
+                        name: url.lastPathComponent,
+                        mediaType: type?.preferredMIMEType,
+                        byteCount: size,
+                        data: nil,
+                        url: destination
                     )
-                } catch {
-                    onError("文件读取失败：\(error.localizedDescription)")
+                )
+            } catch {
+                if failure == nil {
+                    failure = "文件读取失败：\(error.localizedDescription)"
                 }
             }
-            attachments.append(contentsOf: loaded)
-        case .failure(let error):
-            onError("选择文件失败：\(error.localizedDescription)")
         }
+        return (staged, failure)
     }
 }
 
