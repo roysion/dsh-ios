@@ -28,6 +28,10 @@ export class SessionRegistry {
    * @returns {{token: string, expiresAt: number}} the plaintext token and its expiry.
    */
   issue(deviceId) {
+    // One live session per device. Renewing used to append a new entry every time, so
+    // a client that renewed on every reconnect filled the table and pushed *other*
+    // devices' sessions out — those then reconnected in a loop, renewing more.
+    this.endDevice(deviceId)
     if (this.sessions.size >= this.maxSessions) {
       const oldest = this.sessions.keys().next()
       if (!oldest.done) this.sessions.delete(oldest.value)

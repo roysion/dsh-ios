@@ -486,4 +486,30 @@ final class TranscriptTests: XCTestCase {
         model.mergeHistory([userMessage(seq: 10, text: "old")], hasMore: false)
         XCTAssertEqual(model.items.count, 2)
     }
+
+    func testEventsThatCannotBecomeRowsAreNotKept() {
+        let model = makeModel()
+        // The Host emits these around every model step; none of them is a row, and
+        // keeping them grew the transcript for nothing.
+        model.apply(followFrame: .object([
+            "type": .string("snapshot"),
+            "cursor": .number(3),
+            "records": .array([
+                .object(["event": durableEvent(seq: 1, type: "step/start", data: .object([
+                    "turn": .number(1), "step": .number(1),
+                ]))]),
+                .object(["event": durableEvent(seq: 2, type: "step/end", data: .object([
+                    "turn": .number(1), "step": .number(1),
+                ]))]),
+                .object(["event": durableEvent(seq: 3, type: "todo/write", data: .object([:]))]),
+            ]),
+        ]))
+
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertEqual(model.storedEventCount, 0)
+
+        model.apply(followFrame: eventFrame(userMessage(seq: 4, text: "hi")))
+        XCTAssertEqual(model.storedEventCount, 1)
+        XCTAssertEqual(model.items.count, 1)
+    }
 }

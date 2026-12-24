@@ -520,21 +520,25 @@ The full Core audit produced 13 findings with evidence; four are fixed here:
 | `uploadFile` recorded capability under the HTTP path (`/api/session/uploadFileBinary`) while `isAvailable(.uploadFileBinary)` read the RPC name, so a Host without the raw-byte route answered one 404 **per upload** | both sides use the capability name, and the probe honours it |
 | every response body was copied into a `String` although only error paths read it | the preview is capped at 64 KB, and only built for the failure path |
 
-Still open from that audit, with the reason each is not in this round:
+### Phase 13 — sweep, third pass
+
+Five more findings are fixed:
+
+| Defect | Fix |
+|---|---|
+| `rebuildItems()` rebuilt the whole transcript for **every** durable event, and `log` kept every event the Host sent — including `step/start`, `step/end`, `todo/*` and `assistant/attempt`, none of which can become a row | only the five types that produce a row are stored, and only those trigger a rebuild; a test (`storedEventCount`) pins it. A burst of step/todo events no longer costs a transcript rebuild each |
+| `SessionRegistry.issue` appended a session on every renew and evicted the **oldest session in the table**, which could belong to another device: a phone renewing after every reconnect could push a tablet out, and the tablet then renewed in a loop of its own | one live session per device (`endDevice` before `issue`), so the table follows the device count and eviction only matters past `maxSessions` devices |
+| `/ios/auth/renew` and `/ios/auth/probe` were the only unauthenticated endpoints without a limiter | a separate bounded `authLimiter` (120 per window per source) meters them and is swept with the others |
+| boot called `network.begin(requestedProfiles)` *before* binding and never reported the outcome, so a LAN address that failed to bind stayed "selected" and the pairing QR named an address nothing was listening on | the boot path re-begins with the profiles that actually bound |
+| an upgrade refusal answered a bare `403` with no body, and a failing `ensureCookie()` escaped into a socket destroy | the refusal names `UPGRADE_NOT_ALLOWED`, and a failed cookie answers `503 UPSTREAM_UNAVAILABLE` instead of resetting the connection |
+
+Still open (2), with the reason each needs a decision rather than a patch:
 
 - **A bare 404 is still read as "this Host lacks the endpoint".** A reverse proxy
   with the wrong path therefore disables a feature quietly instead of failing
   loudly. Telling the two apart needs a signal the response does not carry, and
-  `EnvelopeTests` pins the current reading — it needs a decision, not a patch.
-- **`rebuildItems()` re-derives the whole transcript per durable event**
-  (`log.keys.sorted()`, O(n) row building, the fold) on the main actor, and `log`
-  keeps every event forever, including event types nothing renders. Both want an
-  incremental projection; that is a design change, not a fix.
-- **`maxResponseBytes` is checked after `URLSession.data(for:)` buffered the body**,
-  so it bounds what is kept, not peak memory (needs `URLSession.bytes`).
-- **Plugin**: `/ios/auth/renew|probe` are not rate limited and
-  `SessionRegistry.issue` evicts the oldest session across devices, so a renewing
-  client can push another device out; a failed `listeners.start()` is not reported
-  to the network controller, so a pairing QR can name an address that never bound;
-  an upgrade refusal answers a bare 403 with no error code, which the client can
-  only treat as retryable.
+  `EnvelopeTests` pins the current reading.
+- **`maxResponseBytes` is checked after `URLSession.data(for:)` buffered the body.**
+  iOS 16 has no chunked response reader (`URLSession.bytes` yields one byte at a
+  time), so cancelling mid-body would cost far more than the guard saves; as it
+  stands the guard bounds what is parsed.

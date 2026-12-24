@@ -936,6 +936,8 @@ public final class HostChatModel: ObservableObject, ChatModel {
         }
         for record in object["records"]?.arrayValue ?? [] {
             guard let raw = record["event"], let event = SessionLogEvent(json: raw) else { continue }
+            // Same rule as `applyDurable`: only the types that become rows are kept.
+            guard Self.affectsTranscript(event.type) else { continue }
             log[event.seq] = event
         }
         // The Host pages this snapshot and says whether anything is older. Without
@@ -989,7 +991,12 @@ public final class HostChatModel: ObservableObject, ChatModel {
 
     private func applyDurable(_ raw: JSONValue) {
         guard let event = SessionLogEvent(json: raw) else { return }
-        log[event.seq] = event
+        // Only events that become rows are kept. The Host sends every session event
+        // (`step/start`, `step/end`, `todo/*`, `assistant/attempt`, `system/*` …);
+        // storing them all grew the log without ever changing what is drawn, and each
+        // one also cost a full transcript rebuild.
+        let rendered = Self.affectsTranscript(event.type)
+        if rendered { log[event.seq] = event }
         if event.seq > cursor {
             cursor = event.seq
         }
@@ -1015,7 +1022,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
         default:
             break
         }
-        rebuildItems()
+        if rendered { rebuildItems() }
     }
 
     private func applyStreamFrame(_ raw: JSONValue) {
@@ -1248,6 +1255,25 @@ public final class HostChatModel: ObservableObject, ChatModel {
         // The live attempt never lives in `items`; it goes to its own observable.
         publishDraft()
     }
+
+    /// Whether this event type can change what the transcript draws.
+    ///
+    /// The other types are still consumed live (`session/title`, `model/selection`,
+    /// `assistant/attempt` clearing the draft), but they never become a row, so they
+    /// are not kept and do not trigger a rebuild.
+    /// @param type - the event type.
+    /// @returns true for the five types ``rebuildItems()`` renders.
+    private static func affectsTranscript(_ type: String) -> Bool {
+        switch type {
+        case "user/message", "assistant/message", "tool/call", "tool/result", "turn/end":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// How many events the transcript is holding (internal, for tests).
+    var storedEventCount: Int { log.count }
 
     private func toolStatus(for event: SessionLogEvent) -> ChatItem.Status {
         let callId = event.data.string("callId") ?? ""

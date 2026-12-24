@@ -280,7 +280,10 @@ function respondFailure(app, res, error) {
 async function dispatchUpgrade(app, req, socket, head) {
   const url = new URL(req.url ?? '/', 'http://ios.invalid')
   if (!isAllowedUpgrade(url.pathname)) {
-    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    // A reason in the body: the client cannot see why an upgrade was refused
+    // otherwise, and "UPGRADE_NOT_ALLOWED" is the one refusal a retry cannot fix.
+    const body = 'UPGRADE_NOT_ALLOWED'
+    socket.end(`HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${String(Buffer.byteLength(body))}\r\n\r\n${body}`)
     return
   }
   let caller
@@ -300,7 +303,17 @@ async function dispatchUpgrade(app, req, socket, head) {
     app.logger.warn('ios-access: cannot refresh device lastSeenAt', error)
   })
 
-  const cookie = await app.upstream.ensureCookie()
+  let cookie
+  try {
+    cookie = await app.upstream.ensureCookie()
+  } catch (error) {
+    // Without a cookie the relay would fail inside the upgrade path, where an
+    // exception becomes a bare socket destroy: the client then sees only a reset.
+    app.logger.warn('ios-access: cannot establish the upstream cookie for an upgrade', error)
+    const body = 'UPSTREAM_UNAVAILABLE'
+    socket.end(`HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${String(Buffer.byteLength(body))}\r\n\r\n${body}`)
+    return
+  }
   const headers = filterRequestHeaders(req.headers, cookie)
   // Forward the app's own key so the upstream's `Sec-WebSocket-Accept` matches
   // what the app expects; the 101 headers are then relayed verbatim.

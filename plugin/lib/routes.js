@@ -181,6 +181,7 @@ export async function handleClientRoute(app, req, res, url) {
       return
     }
     if (method === 'POST' && url.pathname === '/ios/auth/renew') {
+      meterAuthRequest(app, req)
       const body = await readJsonBody(req, app.config.maxBodyBytes)
       const record = requireDevice(app, body)
       const session = app.sessions.issue(record.id)
@@ -188,6 +189,7 @@ export async function handleClientRoute(app, req, res, url) {
       return
     }
     if (method === 'POST' && url.pathname === '/ios/auth/probe') {
+      meterAuthRequest(app, req)
       const body = await readJsonBody(req, app.config.maxBodyBytes)
       const record = requireDevice(app, body)
       sendJson(res, 200, { ok: true, instanceId: app.config.instanceId, deviceId: record.id, deviceExpiresAt: record.expiresAt })
@@ -237,6 +239,27 @@ function requireDevice(app, body) {
     throw new AccessError(401, 'DEVICE_UNKNOWN', 'the device token is not registered on this Host')
   }
   return record
+}
+
+/**
+ * Meter one unauthenticated auth request by source.
+ *
+ * `renew` and `probe` carry only a device token, so they were the one unprotected
+ * path: a client stuck in a reconnect loop could arrive as fast as the network
+ * allowed. The budget is generous (a healthy client renews a few times an hour) and
+ * the table is bounded, so a flood cannot grow it.
+ * @param {object} app - plugin runtime state.
+ * @param {import('node:http').IncomingMessage} req - request.
+ */
+function meterAuthRequest(app, req) {
+  if (app.authLimiter === undefined) return
+  const source = req.socket?.remoteAddress ?? 'unknown'
+  const decision = app.authLimiter.hit(source)
+  if (decision.allowed) return
+  throw Object.assign(
+    new AccessError(429, 'RATE_LIMITED', `too many auth requests; retry in ${String(Math.ceil(decision.retryAfterMs / 1000))} s`),
+    { retryAfterMs: decision.retryAfterMs },
+  )
 }
 
 /**

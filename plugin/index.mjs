@@ -77,6 +77,14 @@ export async function createRuntime({ ctx, config, logger, upstreamOrigin, netwo
       windowMs: resolved.rateLimitWindowMs,
       maxKeys: resolved.maxRateLimitKeys,
     }),
+    // `renew`/`probe` are unauthenticated and cheap, which made them the one place a
+    // reconnect storm could arrive unmetered. A separate table keeps a busy device
+    // from spending the pairing budget and vice versa.
+    authLimiter: new FixedWindowLimiter({
+      limit: 120,
+      windowMs: resolved.rateLimitWindowMs,
+      maxKeys: resolved.maxRateLimitKeys,
+    }),
     upstream: new UpstreamClient({ ctx, origin: upstreamOrigin, logger }),
     connections: new Set(),
     server: undefined,
@@ -284,7 +292,15 @@ export async function apply(ctx, config) {
     : [resolved.profile]
   app.network.begin(bootProfiles)
   ctx.effect(() => listeners.start(bootProfiles)
-    .then(() => app.network.start())
+    .then((result) => {
+      // Hand the controller what actually bound. Booting with the *requested*
+      // profiles left a LAN address that failed to bind still "selected", so the
+      // pairing QR and the trusted-host fence named an address nothing was listening
+      // on — the phone paired successfully and then could never connect.
+      const bound = Array.isArray(result?.bound) ? result.bound : []
+      if (bound.length > 0) app.network.begin(bound)
+      return app.network.start()
+    })
     .then(() => async () => {
       await app.network.dispose()
       await listeners.stop()
@@ -293,6 +309,7 @@ export async function apply(ctx, config) {
   ctx.effect(() => {
     const timer = setInterval(() => {
       app.limiter.sweep()
+      app.authLimiter.sweep()
       app.sessions.sweep()
     }, SWEEP_INTERVAL_MS)
     timer.unref?.()

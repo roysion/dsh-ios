@@ -27,22 +27,22 @@ installs it in-place with a `link:` dependency, which is why editing
 
 ### Option A — the packaged tarball (no npm account, no git)
 
-Download `dsh-ios-access-0.2.1.tgz` from the
-[`plugin-v0.2.1` release](https://github.com/roysion/dsh-ios/releases/tag/plugin-v0.2.1)
+Download `dsh-ios-access-0.2.2.tgz` from the
+[`plugin-v0.2.2` release](https://github.com/roysion/dsh-ios/releases/tag/plugin-v0.2.2)
 and install it from the file you saved:
 
 ```sh
-dsh plugin --profile web add /path/to/dsh-ios-access-0.2.1.tgz
+dsh plugin --profile web add /path/to/dsh-ios-access-0.2.2.tgz
 ```
 
 Or straight from the release URL, if that machine has network access:
 
 ```sh
 dsh plugin --profile web add \
-  https://github.com/roysion/dsh-ios/releases/download/plugin-v0.2.1/dsh-ios-access-0.2.1.tgz
+  https://github.com/roysion/dsh-ios/releases/download/plugin-v0.2.2/dsh-ios-access-0.2.2.tgz
 ```
 
-`https://github.com/roysion/dsh-ios/releases/latest/download/dsh-ios-access-0.2.1.tgz`
+`https://github.com/roysion/dsh-ios/releases/latest/download/dsh-ios-access-0.2.2.tgz`
 is not a stable alias — a tarball install pins exactly what you fetched, so use
 the versioned URL and re-install to move to a newer one.
 
@@ -75,7 +75,7 @@ The package is `private: false` and already has the `files`, `exports` and
 npm. Once one is:
 
 ```sh
-dsh plugin --profile web add dsh-ios-access@^0.2.1
+dsh plugin --profile web add dsh-ios-access@^0.2.2
 ```
 
 That is the only form DSH can update from its own UI (see below), so it is the
@@ -92,7 +92,7 @@ How a new version actually arrives:
 
 | Installed as | How to update | Notes |
 |---|---|---|
-| npm registry spec under its own name | Web GUI → Plugins → the bundle → **Versions → Update**, or `dsh plugin --profile web update dsh-ios-access` | the GUI writes the newest version **exactly** (`0.2.1`, not `^0.2.1`); it is the only form with an Update button |
+| npm registry spec under its own name | Web GUI → Plugins → the bundle → **Versions → Update**, or `dsh plugin --profile web update dsh-ios-access` | the GUI writes the newest version **exactly** (`0.2.2`, not `^0.2.2`); it is the only form with an Update button |
 | git commit (`git+…#sha&path:`) | install the newer commit spec again, or update from a plugin-market entry that pins a newer commit | one click only through the market's Versions view |
 | tarball URL or local `.tgz` | `dsh plugin --profile web add <new tarball>` | no update path; this is a deliberate re-install |
 | local directory (`link:`) | `git pull` in the checkout, then restart the profile | the profile reads the working tree |
@@ -100,7 +100,7 @@ How a new version actually arrives:
 After a **CLI** install or update, restart the profile:
 
 ```sh
-dsh plugin --profile web add dsh-ios-access-0.2.1.tgz   # or `update dsh-ios-access`
+dsh plugin --profile web add dsh-ios-access-0.2.2.tgz   # or `update dsh-ios-access`
 # then restart the `web` profile (or the whole DSH service)
 ```
 

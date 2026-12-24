@@ -1,6 +1,6 @@
 {
   "name": "dsh-ios-access",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "iOS-only access layer for DeepSeek Harness: LAN/TLS listener, QR device pairing, unlimited device registry, and an authenticated reverse proxy for a native iOS client.",
   "license": "MIT",
   "type": "module",
