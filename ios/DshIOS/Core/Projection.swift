@@ -914,6 +914,12 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 activeDraft.apply(chunk: chunk)
             }
             draft = activeDraft
+        } else {
+            // The snapshot is authoritative: no active attempt means the attempt
+            // committed (or was abandoned) while this client was away. Keeping the
+            // old draft left a reply on screen with a spinner that nothing would ever
+            // finish, because the durable event that ends it has already been replayed.
+            draft = nil
         }
         setStreaming(draft?.streaming ?? false)
         DiagnosticsLog.shared.record(

@@ -78,6 +78,9 @@ public final class HostSession: ObservableObject, Identifiable {
     /// with a dead socket — the transcript then never updated again, which is the
     /// second half of the reported freeze. A level (counter) keeps the loss.
     private var pendingLosses = 0
+    /// The generation whose refused upgrade has already been examined, so the two
+    /// loss reports of one socket failure ask the renew endpoint once.
+    private var lastLossGeneration = -1
     private var eventObservation: Task<Void, Never>?
     private var workspacePump: Task<Void, Never>?
     private let transportAdapter: HostTransport
@@ -369,6 +372,25 @@ public final class HostSession: ObservableObject, Identifiable {
     private func handleLoss(_ error: DshError) {
         guard state != .idle else { return }
         lastError = error
+        // One socket loss arrives twice: the mux fails its sinks (which includes
+        // `$events`) and then reports the loss itself. The second report used to bump
+        // `pendingLosses` again, and when it landed just after the supervisor had
+        // reset the counter the freshly ready generation was torn down and reconnected
+        // for nothing (a second full resync of every stream).
+        if error.code == DshError.Code.sessionExpired, lastLossGeneration != generation {
+            lastLossGeneration = generation
+            // A refused upgrade may be a revoked device rather than a restarted Host.
+            // Asking the renew endpoint is the only way to tell, and the supervisor
+            // would otherwise reconnect forever.
+            Task { [weak self] in
+                guard let self else { return }
+                guard let pairingError = await self.auth.refreshAfterRefusal() else { return }
+                self.state = .unauthorized
+                self.lastError = pairingError
+                self.supervisor?.cancel()
+                self.supervisor = nil
+            }
+        }
         if error.needsPairing {
             state = .unauthorized
             supervisor?.cancel()
@@ -379,7 +401,11 @@ public final class HostSession: ObservableObject, Identifiable {
         if state == .connected || state == .connecting {
             state = .reconnecting
         }
-        pendingLosses += 1
+        // Deduplicate the mux+`$events` pair per generation; a later, genuine loss in
+        // the same generation still counts because the supervisor zeroes the counter.
+        if !(error.code == DshError.Code.sessionExpired && pendingLosses > 0) {
+            pendingLosses += 1
+        }
         resumeLossWaiters()
     }
 

@@ -560,6 +560,28 @@ public actor DeviceAuthClient: DeviceAuth {
         lastRenewFailure = nil
     }
 
+    /// Re-examines a refused session.
+    ///
+    /// A 401 on the socket usually means the Host restarted (its session table lives
+    /// in memory), but it can also mean this device was revoked. Only the renew
+    /// endpoint can tell the two apart, and nothing else was asking it: a revoked
+    /// device used to reconnect forever while the host row still showed it online.
+    /// @returns the pairing error when the device was refused, nil when a fresh
+    ///   session was minted or the failure was transient.
+    func refreshAfterRefusal() async -> DshError? {
+        cachedSession = nil
+        lastRenewFailure = nil
+        do {
+            _ = try await renewSession()
+            return nil
+        } catch let failure as DshError where failure.needsPairing {
+            return failure
+        } catch {
+            // Transient (offline, timeout): the supervisor's reconnect will retry.
+            return nil
+        }
+    }
+
     public func currentSession() async -> AuthSession? {
         guard let cachedSession, cachedSession.isValid() else { return nil }
         return cachedSession

@@ -432,4 +432,27 @@ final class TranscriptTests: XCTestCase {
         XCTAssertEqual(model.items.count, 1, "`${turn}:${step}` is one row, not two")
         XCTAssertEqual(model.items.first?.text, "second try")
     }
+
+    func testAResyncSnapshotWithoutAnActiveAttemptClearsTheDraft() {
+        let model = makeModel()
+        model.apply(followFrame: snapshot(cursor: 0, events: []))
+        model.apply(followFrame: streamFrame(.object([
+            "type": .string("start"),
+            "attemptId": .string("attempt-1"),
+            "revision": .number(3),
+            "turn": .number(1),
+            "step": .number(1),
+            "startedAfterSeq": .number(0),
+        ])))
+        model.apply(followFrame: chunkFrame(
+            attemptId: "attempt-1", revision: 4, index: 0, chunk: textDelta("hi")))
+        XCTAssertEqual(model.stream.text, "hi")
+
+        // While this client was away the attempt committed, so the resync carries no
+        // activeAttempt. Holding the old draft left a reply with a spinner that no
+        // event would ever finish.
+        model.apply(followFrame: snapshot(cursor: 5, events: []))
+        XCTAssertFalse(model.stream.active)
+        XCTAssertEqual(model.stream.text, "")
+    }
 }
