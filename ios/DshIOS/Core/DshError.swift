@@ -222,6 +222,11 @@ public extension DshError {
                 retryable: true,
                 message: detail ?? "forbidden (\(endpoint))")
         case 404:
+            // A 404 is how the Host says "no method exports this endpoint" (its own
+            // body carries `gateway/invocation-unavailable`). The contract pins this
+            // to an absent capability; the one case it cannot express is a reverse
+            // proxy answering 404 for a wrong path, which is recorded as still open
+            // in ROADMAP Phase 13 rather than guessed at here.
             return .endpointUnavailable(endpoint, status: status)
         case 405:
             return DshError(

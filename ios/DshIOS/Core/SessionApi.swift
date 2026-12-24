@@ -684,7 +684,7 @@ public final class SessionApi: @unchecked Sendable {
     /// report their last known state instead of guessing.
     @discardableResult
     public func probe(_ capability: EndpointCapability) async throws -> Bool {
-        if capability == .uploadFileBinary { return uploader != nil }
+        if capability == .uploadFileBinary { return uploader != nil && isAvailable(capability) }
         guard let args = capability.probeArguments else { return isAvailable(capability) }
         do {
             _ = try await transport.callJSON(capability.rawValue, args, timeout: nil)
@@ -1024,7 +1024,11 @@ public final class SessionApi: @unchecked Sendable {
         data: Data,
         timeout: TimeInterval? = 600
     ) async throws -> UploadReceipt {
-        if let uploader, !data.isEmpty {
+        // The capability key is the RPC name (`session/uploadFileBinary`); recording
+        // the HTTP path here instead meant `isAvailable(.uploadFileBinary)` never saw
+        // the answer, so every upload on a Host without the route wasted a 404 first.
+        let uploadCapability = EndpointCapability.uploadFileBinary.rawValue
+        if let uploader, !data.isEmpty, isAvailable(.uploadFileBinary) {
             do {
                 let value = try await uploader.postBinary(
                     path: SessionApi.uploadBinaryPath,
@@ -1044,14 +1048,14 @@ public final class SessionApi: @unchecked Sendable {
                 guard !receipt.receiptId.isEmpty else {
                     throw DshError.protocolFailure("session/uploadFileBinary: no receipt")
                 }
-                recordAvailability(SessionApi.uploadBinaryPath, available: true)
+                recordAvailability(uploadCapability, available: true)
                 return receipt
             } catch {
                 let failure = DshError.normalize(error)
                 let missing = failure.isEndpointAbsent(SessionApi.uploadBinaryPath)
                     || (failure.details["status"]?.intValue == 404)
                 guard missing else { throw failure }
-                recordAvailability(SessionApi.uploadBinaryPath, available: false)
+                recordAvailability(uploadCapability, available: false)
             }
         }
 

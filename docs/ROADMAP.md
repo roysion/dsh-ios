@@ -507,3 +507,33 @@ Deliberately still open after this round:
   disclosure), because that is what users asked for in Phase 8.
 - `UpdateCoordinator`'s per-sample re-render and the in-memory-only diagnostics
   export from Phase 12 are still open.
+
+### Phase 13 — sweep, second pass
+
+The full Core audit produced 13 findings with evidence; four are fixed here:
+
+| Defect | Fix |
+|---|---|
+| `session/follow` pages its opening snapshot (50 messages) and reports `hasMore`, and the phone ignored **both** — a conversation longer than 50 messages looked like it simply started there, and `session/page` had no caller at all | the model records `hasMore`, `loadOlderMessages()` pages backwards through `session/page`, older events merge by `seq` (idempotent against a resync), and the transcript shows a 「载入更早的消息」 row |
+| `EventsStream.open()` created its pump outside the lock, so a pull-to-refresh landing while a reconnect was establishing could overwrite the newer pump with an older, never-cancelled one: old-generation `emit`/`waterfall` reached the new bus (duplicate approvals, duplicate emits) | the pump is bound to the generation that opened it, a superseded pump is cancelled instead of stored, and items from a superseded generation are dropped |
+| `uploadFile` recorded capability under the HTTP path (`/api/session/uploadFileBinary`) while `isAvailable(.uploadFileBinary)` read the RPC name, so a Host without the raw-byte route answered one 404 **per upload** | both sides use the capability name, and the probe honours it |
+| every response body was copied into a `String` although only error paths read it | the preview is capped at 64 KB, and only built for the failure path |
+
+Still open from that audit, with the reason each is not in this round:
+
+- **A bare 404 is still read as "this Host lacks the endpoint".** A reverse proxy
+  with the wrong path therefore disables a feature quietly instead of failing
+  loudly. Telling the two apart needs a signal the response does not carry, and
+  `EnvelopeTests` pins the current reading — it needs a decision, not a patch.
+- **`rebuildItems()` re-derives the whole transcript per durable event**
+  (`log.keys.sorted()`, O(n) row building, the fold) on the main actor, and `log`
+  keeps every event forever, including event types nothing renders. Both want an
+  incremental projection; that is a design change, not a fix.
+- **`maxResponseBytes` is checked after `URLSession.data(for:)` buffered the body**,
+  so it bounds what is kept, not peak memory (needs `URLSession.bytes`).
+- **Plugin**: `/ios/auth/renew|probe` are not rate limited and
+  `SessionRegistry.issue` evicts the oldest session across devices, so a renewing
+  client can push another device out; a failed `listeners.start()` is not reported
+  to the network controller, so a pairing QR can name an address that never bound;
+  an upgrade refusal answers a bare 403 with no error code, which the client can
+  only treat as retryable.

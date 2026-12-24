@@ -445,6 +445,13 @@ public final class HostChatModel: ObservableObject, ChatModel {
     @Published public private(set) var items: [ChatItem]
     /// ``items`` folded into renderable rows (see ``ChatRow/group(_:)``).
     @Published public private(set) var rows: [ChatRow]
+    /// Whether the Host holds messages older than the window this client has.
+    ///
+    /// `session/follow` pages its opening snapshot (50 messages by default) and
+    /// says so with `hasMore`; ignoring that flag made every conversation longer
+    /// than 50 messages look like it simply started there.
+    @Published public private(set) var hasMoreHistory = false
+    @Published public private(set) var isLoadingHistory = false
     @Published public private(set) var pendingApprovals: [ApprovalRequest]
     @Published public private(set) var pendingQuestions: [QuestionRequest]
     @Published public private(set) var isStreaming: Bool
@@ -641,6 +648,52 @@ public final class HostChatModel: ObservableObject, ChatModel {
         } catch {
             lastError = DshError.normalize(error)
         }
+    }
+
+    // MARK: Older history
+
+    /// How many messages one `session/page` asks for.
+    static let historyPageSize = 50
+
+    /// Loads one page of messages older than the oldest one held.
+    ///
+    /// `session/follow` opens on the *tail* of the conversation (50 messages by
+    /// default) and reports `hasMore`; the rest comes from `session/page` and is
+    /// merged by `seq` into the same log, which keeps it idempotent against a resync.
+    public func loadOlderMessages() async throws {
+        guard hasMoreHistory, !isLoadingHistory else { return }
+        guard let oldest = log.keys.min() else {
+            hasMoreHistory = false
+            return
+        }
+        isLoadingHistory = true
+        defer { isLoadingHistory = false }
+        do {
+            let page = try await session.api.page(
+                sessionId: sessionId,
+                throughSeq: oldest - 1,
+                maxMessages: HostChatModel.historyPageSize)
+            mergeHistory(page.events, hasMore: page.hasMore)
+        } catch {
+            let failure = DshError.normalize(error)
+            lastError = failure
+            throw failure
+        }
+    }
+
+    /// Merges a page of older wire events into the transcript (internal for tests).
+    /// @param events - the `event` payloads from `session/page`.
+    /// @param hasMore - whether the Host holds even older messages.
+    func mergeHistory(_ events: [JSONValue], hasMore: Bool) {
+        var added = 0
+        for raw in events {
+            guard let event = SessionLogEvent(json: raw) else { continue }
+            if log[event.seq] == nil { added += 1 }
+            log[event.seq] = event
+        }
+        hasMoreHistory = hasMore
+        guard added > 0 else { return }
+        rebuildItems()
     }
 
     // MARK: `$events` observation
@@ -884,6 +937,12 @@ public final class HostChatModel: ObservableObject, ChatModel {
         for record in object["records"]?.arrayValue ?? [] {
             guard let raw = record["event"], let event = SessionLogEvent(json: raw) else { continue }
             log[event.seq] = event
+        }
+        // The Host pages this snapshot and says whether anything is older. Without
+        // this the client cannot tell "the conversation started here" from "there are
+        // 300 more messages above".
+        if let more = object["hasMore"]?.boolValue {
+            hasMoreHistory = more
         }
         if snapshotCursor > cursor {
             cursor = snapshotCursor

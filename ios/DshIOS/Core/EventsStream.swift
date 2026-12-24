@@ -501,7 +501,7 @@ public final class EventsStream: @unchecked Sendable {
         let task = Task { [weak self] in
             do {
                 for try await item in stream {
-                    self?.handle(item)
+                    self?.handle(item, generation: openedGeneration)
                 }
                 // The pump reports against the generation it was opened for: after
                 // a reconnect its tail must not kill the fresh generation.
@@ -511,7 +511,15 @@ public final class EventsStream: @unchecked Sendable {
             }
         }
         lock.lock()
-        pump = task
+        // Only the newest generation owns the pump. Two overlapping `open()` calls —
+        // a pull-to-refresh landing while a reconnect is already establishing —
+        // otherwise left the loser's task unreferenced and running, feeding old
+        // generation emits into the new bus (duplicate approvals, duplicate emits).
+        if openedGeneration == generation {
+            pump = task
+        } else {
+            task.cancel()
+        }
         lock.unlock()
 
         let deadline = Task { [weak self] in
@@ -608,9 +616,15 @@ public final class EventsStream: @unchecked Sendable {
 
     // MARK: Frame handling
 
-    private func handle(_ item: JSONValue) {
+    private func handle(_ item: JSONValue, generation openedGeneration: Int) {
+        lock.lock()
+        let current = generation
+        lock.unlock()
+        // A superseded pump keeps yielding until it observes its cancellation; its
+        // items belong to an older generation and must not reach the current bus.
+        guard openedGeneration == current else { return }
         guard let object = item.objectValue, let type = object["type"]?.stringValue else {
-            handleLoss(.protocolFailure("$events item is not an object"))
+            handleLoss(.protocolFailure("$events item is not an object"), generation: openedGeneration)
             return
         }
         switch type {

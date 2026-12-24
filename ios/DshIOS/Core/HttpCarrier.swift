@@ -215,7 +215,13 @@ public final class HttpCarrier: RpcCalling, BinaryUploading, @unchecked Sendable
                     code: DshError.Code.bodyTooLarge,
                     message: "\(method): \(data.count) byte response exceeds the \(maxResponseBytes) byte guard")
             }
-            return (http.statusCode, data, String(decoding: data, as: UTF8.self))
+            // Only an error path ever reads this text (a decoded body is turned into
+            // JSON from `data`), so a huge response must not be copied into a String
+            // on the main thread just to be discarded.
+            let preview = data.count <= 64 * 1024
+                ? String(decoding: data, as: UTF8.self)
+                : String(decoding: data.prefix(64 * 1024), as: UTF8.self)
+            return (http.statusCode, data, preview)
         }
     }
 }

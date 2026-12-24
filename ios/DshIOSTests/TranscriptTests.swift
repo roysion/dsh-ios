@@ -455,4 +455,35 @@ final class TranscriptTests: XCTestCase {
         XCTAssertFalse(model.stream.active)
         XCTAssertEqual(model.stream.text, "")
     }
+
+    func testTheSnapshotSaysWhetherOlderMessagesExist() {
+        let model = makeModel()
+        model.apply(followFrame: .object([
+            "type": .string("snapshot"),
+            "cursor": .number(200),
+            "records": .array([.object(["event": userMessage(seq: 150, text: "tail")])]),
+            "hasMore": .bool(true),
+        ]))
+
+        XCTAssertTrue(model.hasMoreHistory)
+        XCTAssertEqual(model.items.count, 1)
+    }
+
+    func testOlderMessagesMergeInOrderAndAreIdempotent() {
+        let model = makeModel()
+        model.apply(followFrame: .object([
+            "type": .string("snapshot"),
+            "cursor": .number(200),
+            "records": .array([.object(["event": userMessage(seq: 150, text: "tail")])]),
+            "hasMore": .bool(true),
+        ]))
+
+        model.mergeHistory([userMessage(seq: 10, text: "old")], hasMore: false)
+        XCTAssertEqual(model.items.map(\.text), ["old", "tail"])
+        XCTAssertFalse(model.hasMoreHistory)
+
+        // A page that overlaps what is already held must not duplicate anything.
+        model.mergeHistory([userMessage(seq: 10, text: "old")], hasMore: false)
+        XCTAssertEqual(model.items.count, 2)
+    }
 }

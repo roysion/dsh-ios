@@ -194,6 +194,7 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: DshSpacing.m) {
+                        loadOlderMessagesButton
                         connectionBanner
                         transcriptBody
                         if !model.todos.isEmpty {
@@ -349,6 +350,39 @@ struct ChatView: View {
                 }
             )
             .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var loadOlderMessagesButton: some View {
+        if model.hasMoreHistory {
+            // The Host pages the opening snapshot, so a long conversation starts at
+            // its tail and the rest is asked for on demand.
+            Button {
+                Task {
+                    // A failure lands in `model.lastError`, which the composer's
+                    // banner already shows.
+                    try? await model.loadOlderMessages()
+                }
+            } label: {
+                HStack(spacing: DshSpacing.xs) {
+                    if model.isLoadingHistory {
+                        ProgressView().scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "arrow.up.circle")
+                            .font(DshFont.caption)
+                    }
+                    Text(model.isLoadingHistory ? "正在载入更早的消息…" : "载入更早的消息")
+                        .font(DshFont.caption)
+                }
+                .foregroundColor(DshColor.textSecondary)
+                .frame(maxWidth: .infinity, minHeight: DshMetrics.hitTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isLoadingHistory)
+            .accessibilityLabel("载入更早的消息")
+            .accessibilityHint("向主机询问这个会话更早的记录")
+        }
     }
 
     @ViewBuilder
