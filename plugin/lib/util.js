@@ -15,7 +15,7 @@ export const PROTOCOL = '1'
  * Version advertised by `/ios/health`. Kept in step with `package.json` by a
  * test, because the two numbers mean the same thing to the app and to npm.
  */
-export const VERSION = '0.2.0'
+export const VERSION = '0.2.1'
 
 /** Errors answered to a client as `{"error":code,"message":...}`. */
 export class AccessError extends Error {
