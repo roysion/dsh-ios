@@ -21,6 +21,8 @@ struct GeneralSettingsView: View {
     @State private var confirmClearLog = false
     @State private var copiedReport = false
     @State private var isChecking = false
+    /// The exported report file, driving the share sheet.
+    @State private var reportShare: ShareItem?
 
     private static let repositoryURL = URL(string: "https://github.com/roysion/dsh-ios")
     private static let installDocURL = URL(string: "https://github.com/roysion/dsh-ios/blob/main/docs/INSTALL.md")
@@ -170,11 +172,20 @@ struct GeneralSettingsView: View {
 
     private var diagnosticsSection: some View {
         Section {
-            ShareLink(item: DiagnosticsLog.shared.export(
-                host: nil, status: nil, fingerprint: nil, appVersion: appVersion)) {
-                Label("导出诊断报告", systemImage: "square.and.arrow.up")
+            // A `.txt` file rather than a bare string: the sheet's "存储到文件"
+            // saved a nameless text item, and a bug report has to be a document you
+            // can find again.
+            Button {
+                reportShare = DiagnosticsLog.shared.exportFile(
+                    host: nil, status: nil, fingerprint: nil, appVersion: appVersion
+                ).map { ShareItem(url: $0, title: "DSH iOS diagnostics") }
+            } label: {
+                Label("导出诊断报告（.txt）", systemImage: "square.and.arrow.up")
             }
-            .accessibilityHint("导出前会脱敏：令牌、Bearer 头、配对码都替换成 <redacted>")
+            .accessibilityHint("导出为 .txt 文件；令牌、Bearer 头、配对码都会替换成 <redacted>")
+            .sheet(item: $reportShare) { item in
+                ShareSheet(activityItems: [item.url])
+            }
 
             Button {
                 UIPasteboard.general.string = DiagnosticsLog.shared.export(

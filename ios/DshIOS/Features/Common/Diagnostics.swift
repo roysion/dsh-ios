@@ -153,6 +153,45 @@ final class DiagnosticsLog: ObservableObject {
 
     // MARK: - Redaction
 
+    /// Writes the report next to a `.txt` name and hands back the file.
+    ///
+    /// `ShareLink(item: String)` gives the sheet a bare string, and what lands is up
+    /// to the destination: Files saved it without an extension and AirDrop peers saw
+    /// a generic text item, which is useless for a bug report that has to be read
+    /// later. A named `.txt` file also copies to iCloud Drive / Files as a document.
+    /// @param host - the selected host, for the header.
+    /// @param status - its last status, for the header.
+    /// @param fingerprint - the pinned key fingerprint, when known.
+    /// @param appVersion - `0.1.13 (25)`.
+    /// @returns the file URL, or `nil` when the temporary directory cannot be written.
+    func exportFile(
+        host: HostRef?,
+        status: HostStatus?,
+        fingerprint: String?,
+        appVersion: String,
+        now: Date = Date()
+    ) -> URL? {
+        let text = export(host: host, status: status, fingerprint: fingerprint, appVersion: appVersion)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dsh-ios-diagnostics-\(Self.fileStamp(now)).txt")
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// `20261224-195233`: sortable, readable, and unique enough for a share target.
+    /// @param date - the moment the report was produced.
+    /// @returns the stamp used in the file name.
+    static func fileStamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter.string(from: date)
+    }
+
     private static let tokenPatterns: [String] = [
         // dsh1.<instanceId>.<token> pairing keys
         #"dsh1\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"#,

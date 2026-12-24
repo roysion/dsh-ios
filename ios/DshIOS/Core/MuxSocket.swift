@@ -496,6 +496,15 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         guard isCurrent else { return }
 
         var failure = DshError.transport(error, context: "remote.mux")
+        if let http = task.response as? HTTPURLResponse, http.statusCode == 502 || http.statusCode == 503 {
+            // The plugin answered a status instead of resetting, which only happens
+            // when *it* could not reach its own DSH: name that, or the app looks like
+            // it is failing at the network layer and retries blind.
+            failure = DshError(
+                code: "UPSTREAM_UNAVAILABLE",
+                retryable: true,
+                message: "the access plugin could not reach DSH (HTTP \(http.statusCode))")
+        }
         if let http = task.response as? HTTPURLResponse,
            http.statusCode == 401 || http.statusCode == 403 {
             // A refused upgrade is almost always a session the plugin no longer

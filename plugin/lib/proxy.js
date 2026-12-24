@@ -360,7 +360,11 @@ async function dispatchUpgrade(app, req, socket, head) {
   headers.connection = 'Upgrade'
   headers.upgrade = 'websocket'
   const upstream = app.upstream.createRequest({ method: 'GET', path: `${url.pathname}${url.search}`, headers })
+  // Whether the 101 already went out: once it has, the socket is a byte relay and
+  // only a destroy is possible; before it, the app can still be told *why*.
+  const relay = { upgraded: false }
   upstream.once('upgrade', (response, upstreamSocket, upstreamHead) => {
+    relay.upgraded = true
     const lines = [`HTTP/1.1 ${String(response.statusCode)} ${response.statusMessage ?? 'Switching Protocols'}`]
     for (let i = 0; i < response.rawHeaders.length; i += 2) {
       lines.push(`${response.rawHeaders[i]}: ${response.rawHeaders[i + 1]}`)
@@ -376,7 +380,12 @@ async function dispatchUpgrade(app, req, socket, head) {
     }
     upstreamSocket.once('error', destroy)
     socket.once('error', destroy)
-    upstreamSocket.once('close', () => { socket.destroy() })
+    upstreamSocket.once('close', () => {
+      // Worth a line of its own: this is the mux dying under a live app, and the
+      // only place it is visible is the Host's own log.
+      app.logger.warn(`ios-access: upstream mux closed (${url.pathname})`)
+      socket.destroy()
+    })
     socket.once('close', () => { upstreamSocket.destroy() })
   })
   upstream.once('response', (response) => {
@@ -395,6 +404,13 @@ async function dispatchUpgrade(app, req, socket, head) {
   upstream.once('error', (error) => {
     app.logger.warn('ios-access: upstream upgrade failed', error)
     app.connections.delete(socket)
+    if (!relay.upgraded && !socket.destroyed) {
+      // A bare destroy left the app with a reset and nothing to report: it retried
+      // blind, once every second and a half, for as long as the failure lasted.
+      const body = 'UPSTREAM_UNAVAILABLE'
+      socket.end(`HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${String(Buffer.byteLength(body))}\r\n\r\n${body}`)
+      return
+    }
     socket.destroy()
   })
   upstream.end()

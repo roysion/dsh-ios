@@ -27,22 +27,22 @@ installs it in-place with a `link:` dependency, which is why editing
 
 ### Option A — the packaged tarball (no npm account, no git)
 
-Download `dsh-ios-access-0.2.3.tgz` from the
-[`plugin-v0.2.3` release](https://github.com/roysion/dsh-ios/releases/tag/plugin-v0.2.3)
+Download `dsh-ios-access-0.2.4.tgz` from the
+[`plugin-v0.2.4` release](https://github.com/roysion/dsh-ios/releases/tag/plugin-v0.2.4)
 and install it from the file you saved:
 
 ```sh
-dsh plugin --profile web add /path/to/dsh-ios-access-0.2.3.tgz
+dsh plugin --profile web add /path/to/dsh-ios-access-0.2.4.tgz
 ```
 
 Or straight from the release URL, if that machine has network access:
 
 ```sh
 dsh plugin --profile web add \
-  https://github.com/roysion/dsh-ios/releases/download/plugin-v0.2.3/dsh-ios-access-0.2.3.tgz
+  https://github.com/roysion/dsh-ios/releases/download/plugin-v0.2.4/dsh-ios-access-0.2.4.tgz
 ```
 
-`https://github.com/roysion/dsh-ios/releases/latest/download/dsh-ios-access-0.2.3.tgz`
+`https://github.com/roysion/dsh-ios/releases/latest/download/dsh-ios-access-0.2.4.tgz`
 is not a stable alias, and now resolves to nothing at all: plugin releases are
 published as pre-releases (see below), so `latest` is the *app* release. A tarball
 install pins exactly what you fetched — use the versioned URL and re-install to
@@ -51,7 +51,7 @@ move to a newer one.
 Plugin releases are published as **pre-releases** on purpose: this repository also
 publishes the app (`v0.1.12`), and GitHub's `releases/latest` — which the app's
 update card reads — is the newest release of the *repository*, not of the app line.
-Before that convention a `plugin-v0.2.3` published after `v0.1.12` made the phone
+Before that convention a `plugin-v0.2.4` published after `v0.1.12` made the phone
 report that its update had no installable IPA.
 
 ### Option B — a pinned git commit (needs git + network)
@@ -83,7 +83,7 @@ The package is `private: false` and already has the `files`, `exports` and
 npm. Once one is:
 
 ```sh
-dsh plugin --profile web add dsh-ios-access@^0.2.3
+dsh plugin --profile web add dsh-ios-access@^0.2.4
 ```
 
 That is the only form DSH can update from its own UI (see below), so it is the
@@ -99,7 +99,7 @@ Two steps enable it, and only the first needs an npm account:
    instead of the local link:
 
    ```sh
-   dsh plugin --profile web add dsh-ios-access@0.2.3
+   dsh plugin --profile web add dsh-ios-access@0.2.4
    ```
 
 The Web GUI then lists this bundle's versions and offers **Update** for each new
@@ -126,7 +126,7 @@ How a new version actually arrives:
 After a **CLI** install or update, restart the profile:
 
 ```sh
-dsh plugin --profile web add dsh-ios-access-0.2.3.tgz   # or `update dsh-ios-access`
+dsh plugin --profile web add dsh-ios-access-0.2.4.tgz   # or `update dsh-ios-access`
 # then restart the `web` profile (or the whole DSH service)
 ```
 
@@ -134,7 +134,7 @@ Then confirm the bundle is live:
 
 ```sh
 dsh plugin --profile web why dsh-ios-access
-curl -s http://127.0.0.1:3445/ios/health     # {"ok":true,…,"version":"0.2.3"}
+curl -s http://127.0.0.1:3445/ios/health     # {"ok":true,…,"version":"0.2.4"}
 ```
 
 The settings page is **Settings → iOS access** in the Web GUI; it appears once

@@ -679,3 +679,58 @@ registry (`update: 'registry'`) or from a pinned git commit (`update: 'git'`) �
 this profile installs it from a `link:`, so there is nothing to compare a version
 against and the GUI shows no Update. `docs/PLUGIN-INSTALL.md` §D records the two
 steps that change that (publish `dsh-ios-access` to npm, then install it by name).
+
+## Phase 15 — Field report 10: a Windows Host that never stops reconnecting
+
+### What the exported log actually said
+
+The report is one host (`surfacebook`, `10.126.126.8:3445`, plugin 0.2.3) and the
+`chat` lines repeat a two-line pattern every second and a half for twenty minutes:
+
+```
+10:14:52.372 [chat] follow open
+10:14:52.563 [chat] follow error transport/failed
+```
+
+with `load connect=connected gen=15` in between. Three conclusions:
+
+1. **The socket generation is fine; one session stream is not.** `follow open`
+   happens only once `$events` is ready (`session.state == .connected`), so pairing,
+   HTTP and the mux upgrade all worked. What fails is `session/follow` *on* that mux,
+   which is why the mux itself keeps counting generations.
+2. **`transport/failed` is a non-URLSession error** (`DshError.transport` maps only
+   `NSURLErrorDomain` codes; a POSIX reset falls through). So the mux socket is torn
+   down underneath the app rather than answering an error frame — the app cannot see
+   *why*, and retried blind.
+3. **Three chats loop at once** (`seq=3495`, `seq=615`, `seq=12365` — the cache holds
+   six), which tripled the lines and made one failure look like three.
+
+Two `[stall] main thread unresponsive` entries (10.9 s each) sit right after a failing
+`load` (`sessions=99` / `sessions=103` at the second one). Those are the app's own
+main-thread cost, not the loop.
+
+### What is fixed on both sides
+
+| Side | Change |
+|---|---|
+| app | the follow loop backs off 0.5 → 1 → 2 → 4 → 8 → 15 s instead of retrying every half second for ever |
+| app | an opening that dies before its snapshot halves the page (500 → 250 → 125 → 62 → 50) and retries, so a Host that cannot deliver a multi-megabyte opening still gets a usable session |
+| app | diagnostics lines carry the session (`follow open #c7e6a1 window=500`), so an export attributes each line to a conversation |
+| app | the snapshot line now carries `apply=<ms>`, the one measurement that turns a reported freeze into a number |
+| app | a mux answer of `502`/`503` is named `UPSTREAM_UNAVAILABLE` instead of a generic transport failure |
+| plugin 0.2.4 | an upstream upgrade failure answers `502 UPSTREAM_UNAVAILABLE` *before* the 101 instead of destroying the socket silently, and a relay that closes after the 101 logs `upstream mux closed` on the Host |
+
+What is still unknown is the *Host-side* reason on Windows: the plugin now prints it
+(`ios-access: upstream mux closed`) in whatever log window DSH itself logs to, which
+is the next thing to read if the loop survives 0.2.4.
+
+### The diagnostics export is a file now
+
+`ShareLink(item: String)` handed the sheet a bare string: Files saved it without an
+extension and AirDrop peers saw a generic text item. Both settings screens now write
+`dsh-ios-diagnostics-<yyyyMMdd-HHmmss>.txt` to the temporary directory and share that
+URL, so the report arrives as a named `.txt` document.
+
+Verification: `93` Swift checks and `111` plugin tests pass; `node --check` clean; the
+NAS profile reloaded the bundle in place to `0.2.4` (`/ios/health` answers `"0.2.4"`,
+the management prefix still answers `404`).

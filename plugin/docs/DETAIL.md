@@ -263,10 +263,10 @@ DSH 本身**不会自动更新已安装的 bundle**：启动 profile、升级 DS
 
 | 当初的安装方式 | 升级方式 |
 |---|---|
-| npm 包名（`dsh-ios-access@^0.2.3`） | Web 界面 → Plugins → 本 bundle → **Versions → Update**，或 `dsh plugin --profile web update dsh-ios-access` |
+| npm 包名（`dsh-ios-access@^0.2.4`） | Web 界面 → Plugins → 本 bundle → **Versions → Update**，或 `dsh plugin --profile web update dsh-ios-access` |
 | 固定 commit（`git+…#<sha>&path:/plugin`） | 用新 commit 的 spec 再装一次 |
 | 本地目录（`link:`） | 在 checkout 里 `git pull`，然后重启 profile |
-| tarball（`…/releases/download/plugin-v0.2.3/dsh-ios-access-0.2.3.tgz`） | 装新版本的 tarball |
+| tarball（`…/releases/download/plugin-v0.2.4/dsh-ios-access-0.2.4.tgz`） | 装新版本的 tarball |
 
 命令行安装或升级之后要**重启该 profile**（从 Web 界面的 Plugins 页安装则立即生效）。装完确认：
 

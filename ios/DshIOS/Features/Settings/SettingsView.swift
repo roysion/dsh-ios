@@ -88,6 +88,8 @@ struct SettingsView: View {
     @State private var actionMessage: String?
     @State private var actionMessageIsError = false
     @State private var copiedField: String?
+    /// The exported report file, driving the share sheet.
+    @State private var reportShare: ShareItem?
 
     @State private var isLoading = false
     @State private var isConnecting = false
@@ -448,9 +450,21 @@ struct SettingsView: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("日志记录，\(logEntryCount) 条")
 
-            ShareLink(item: diagnosticsReport) {
-                Label("导出诊断报告", systemImage: "square.and.arrow.up")
+            // Exported as a named `.txt` document: a bare string left the sheet to
+            // invent a name (Files saved it with no extension at all).
+            Button {
+                reportShare = DiagnosticsLog.shared.exportFile(
+                    host: host,
+                    status: status,
+                    fingerprint: fingerprint,
+                    appVersion: appVersion
+                ).map { ShareItem(url: $0, title: "DSH iOS diagnostics") }
+            } label: {
+                Label("导出诊断报告（.txt）", systemImage: "square.and.arrow.up")
                     .contentShape(Rectangle())
+            }
+            .sheet(item: $reportShare) { item in
+                ShareSheet(activityItems: [item.url])
             }
 
             Button {

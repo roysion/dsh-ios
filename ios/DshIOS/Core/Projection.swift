@@ -532,6 +532,13 @@ public final class HostChatModel: ObservableObject, ChatModel {
     private var policyTools: Set<String> = []
     private var allowSessionAll = false
     private var followTask: Task<Void, Never>?
+    /// Messages the next `session/follow` opening asks for.
+    ///
+    /// Starts at the DSH-sized page and halves — down to ``historyMinPageMessages`` —
+    /// while an opening dies before its snapshot arrived, so a Host that cannot
+    /// deliver a multi-megabyte opening still yields a working session with a shorter
+    /// first page.
+    private var followMessageLimit = HostChatModel.historyPageSize
     private var eventTask: Task<Void, Never>?
     private var observedGeneration: Int = -1
     private var hasLoaded = false
@@ -896,12 +903,13 @@ public final class HostChatModel: ObservableObject, ChatModel {
     /// its default tail (50 messages), which on a tool-heavy turn is the current
     /// turn alone.
     /// @param target - the session to follow.
+    /// @param maxMessages - how many messages this opening may carry.
     /// @returns the `request` members.
-    static func followRequest(_ target: String) -> [String: JSONValue] {
+    static func followRequest(_ target: String, maxMessages: Int = historyPageSize) -> [String: JSONValue] {
         [
             "address": SessionApi.sessionAddress(target),
             "assistantStream": .bool(true),
-            "maxMessages": .number(Double(historyPageSize)),
+            "maxMessages": .number(Double(maxMessages)),
             "turnWindow": .object([
                 "minMessages": .number(Double(historyMinMessages)),
                 "minTurns": .number(Double(historyMinTurns)),
@@ -909,11 +917,37 @@ public final class HostChatModel: ObservableObject, ChatModel {
         ]
     }
 
+    /// The smallest opening this client falls back to when a full one never lands.
+    static let historyMinPageMessages = 50
+
+    /// Retry delay for the `session/follow` loop.
+    ///
+    /// The loop used to retry every half second for ever: a host whose stream kept
+    /// failing (the phone's log shows one `follow open` / `transport/failed` pair
+    /// every ~1.5 s for twenty minutes) burned battery, filled the diagnostics log,
+    /// and left the screen saying 「重连中」 with no way out. Doubling to a 15 s cap
+    /// keeps a genuinely broken stream cheap while a transient one still recovers
+    /// quickly.
+    /// @param failures - consecutive failures so far.
+    /// @returns the delay in seconds.
+    static func followRetryDelay(failures: Int) -> TimeInterval {
+        let step = min(max(failures, 1), 6)
+        let base = 0.5 * pow(2, Double(step - 1))
+        return min(base, 15)
+    }
+
     private func restartFollow() {
         followTask?.cancel()
         followTask = nil
         startFollow()
     }
+
+    /// Short session identity for diagnostics lines.
+    ///
+    /// Several chats are cached at once and each logs its own `follow open` / `follow
+    /// error` pairs, so an exported report without it is a wall of identical lines
+    /// that cannot be attributed to a conversation.
+    private var logTag: String { "#\(sessionId.suffix(6))" }
 
     private func startFollow() {
         guard hasLoaded else { return }
@@ -927,11 +961,11 @@ public final class HostChatModel: ObservableObject, ChatModel {
                     try? await Task.sleep(nanoseconds: 200_000_000)
                     continue
                 }
-                let args: [String: JSONValue] = ["request": .object(Self.followRequest(target))]
+                let args: [String: JSONValue] = ["request": .object(Self.followRequest(target, maxMessages: self.followMessageLimit))]
                 let stream = session.openStream(method: SessionApi.sessionFollow, args: args)
                 var receivedSnapshot = false
                 var applied = 0
-                DiagnosticsLog.shared.record("chat", "follow open")
+                DiagnosticsLog.shared.record("chat", "follow open \(self.logTag) window=\(self.followMessageLimit)")
                 do {
                     for try await frame in stream {
                         if Task.isCancelled { return }
@@ -941,7 +975,8 @@ public final class HostChatModel: ObservableObject, ChatModel {
                             }
                             receivedSnapshot = true
                             failures = 0
-                            DiagnosticsLog.shared.record("chat", "follow snapshot")
+                            self.followMessageLimit = HostChatModel.historyPageSize
+                            DiagnosticsLog.shared.record("chat", "follow snapshot \(self.logTag)")
                         }
                         self.apply(followFrame: frame)
                         // Same reason as `$events`: keep the main actor schedulable
@@ -954,7 +989,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 } catch {
                     if Task.isCancelled { return }
                     let failure = DshError.normalize(error)
-                    DiagnosticsLog.shared.record("chat", "follow error \(failure.code)")
+                    DiagnosticsLog.shared.record("chat", "follow error \(failure.code) \(self.logTag)")
                     if failure.code == DshError.Code.cancelled { return }
                     if failure.needsPairing {
                         // Nothing this client can do; pairing is the only way back.
@@ -972,15 +1007,14 @@ public final class HostChatModel: ObservableObject, ChatModel {
                     }
                     failures += 1
                     self.lastError = failure
-                    if failures >= 6 {
-                        // Keep trying, but slowly. A protocol or endpoint failure
-                        // used to end the loop silently until the user picked
-                        // 重新加载; a slow retry is strictly better than a dead screen.
-                        failures = 5
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    } else {
-                        try? await Task.sleep(nanoseconds: 500_000_000)
+                    if !receivedSnapshot, self.followMessageLimit > Self.historyMinPageMessages {
+                        // The opening never arrived: ask for less history next time
+                        // instead of repeating the same failing request.
+                        self.followMessageLimit = max(Self.historyMinPageMessages, self.followMessageLimit / 2)
+                        DiagnosticsLog.shared.record("chat", "follow shrink \(self.logTag) window=\(self.followMessageLimit)")
                     }
+                    let delay = Self.followRetryDelay(failures: failures)
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 }
             }
         }
@@ -1005,6 +1039,11 @@ public final class HostChatModel: ObservableObject, ChatModel {
     }
 
     private func applySnapshot(_ object: [String: JSONValue]) {
+        // Timed because a snapshot is the one place a phone can spend a full second
+        // on the main actor: applying ~4000 records and rebuilding ~1500 rows. The
+        // millisecond count in the diagnostics log is what turns a reported freeze
+        // into a number.
+        let started = Date()
         let snapshotCursor = object["cursor"]?.intValue ?? -1
         // A resync snapshot (we already hold history) merges by `seq`; the
         // first snapshot of a generation replaces the local window.
@@ -1074,7 +1113,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
         setStreaming(draft?.streaming ?? false)
         DiagnosticsLog.shared.record(
             "chat",
-            "snapshot records=\(object["records"]?.arrayValue?.count ?? 0) log=\(log.count) seq=\(cursor)")
+            "snapshot \(logTag) records=\(object["records"]?.arrayValue?.count ?? 0) log=\(log.count) seq=\(cursor) apply=\(Int(Date().timeIntervalSince(started) * 1000))ms")
         rebuildItems()
     }
 
