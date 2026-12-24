@@ -81,12 +81,19 @@ extension DshError {
         case "PAIRING_INVALID": return "配对码无效"
         case "RATE_LIMITED": return "尝试过于频繁"
         case "UNAUTHENTICATED": return "设备未授权"
+        case "auth/session-expired": return "会话已过期"
+        case "auth/forbidden": return "主机拒绝了请求"
+        case "DEVICE_REVOKED": return "设备已被注销"
+        case "DEVICE_UNKNOWN", "DEVICE_EXPIRED": return "设备凭据已失效"
+        case "needs-pairing": return "需要重新配对"
         case "PEER_IDENTITY_MISMATCH": return "主机身份已变化"
         case "NOT_LOOPBACK": return "只能在主机本机操作"
         case "UPGRADE_NOT_ALLOWED": return "主机拒绝了该连接"
         case "gateway/invocation-unavailable", "endpoint_unavailable": return "主机不支持此操作"
         case "METHOD_NOT_ALLOWED": return "主机不支持此操作"
-        case "UNREACHABLE", "TIMEOUT", "transition/offline", "transport/offline": return "无法连接主机"
+        case "UNREACHABLE", "TIMEOUT", "transition/offline", "transport/offline",
+             "transport/unreachable", "transport/failed": return "无法连接主机"
+        case "transport/timeout", "carrier/connect-timeout": return "请求超时"
         case "carrier/lost": return "连接已断开"
         case "carrier/ready-timeout": return "连接超时"
         case "protocol/invalid-response": return "主机响应异常"
@@ -102,6 +109,10 @@ extension DshError {
         case "PAIRING_INVALID": return "配对码不正确或已被使用，请重新扫描。"
         case "RATE_LIMITED": return "短时间内尝试次数过多，请稍后再试。"
         case "UNAUTHENTICATED": return "本设备的令牌已失效，需要重新配对。"
+        case "auth/session-expired": return "登录会话过期，正在自动续期；主机没回应时会重连。"
+        case "DEVICE_REVOKED": return "这台主机已经注销了本机，需要重新配对。"
+        case "DEVICE_UNKNOWN", "DEVICE_EXPIRED": return "主机不再认识本机的配对凭据，需要重新配对。"
+        case "transport/timeout": return "连接主机超时，可能是主机休眠、网络切换，或防火墙丢弃了连接。"
         case "PEER_IDENTITY_MISMATCH": return "主机的实例标识与上次不同，请确认后重新配对。"
         default: return "请稍后重试。"
         }
@@ -114,9 +125,11 @@ extension DshError {
             return "在主机上打开配对面板，重新生成二维码后再扫一次。"
         case "RATE_LIMITED":
             return "等待一分钟后再试。"
-        case "UNAUTHENTICATED", "PEER_IDENTITY_MISMATCH":
+        case "UNAUTHENTICATED", "PEER_IDENTITY_MISMATCH",
+             "DEVICE_REVOKED", "DEVICE_UNKNOWN", "DEVICE_EXPIRED", "needs-pairing":
             return "在主机列表中删除该主机并重新配对。"
-        case "UNREACHABLE", "TIMEOUT", "carrier/lost", "carrier/ready-timeout", "transport/offline":
+        case "UNREACHABLE", "TIMEOUT", "carrier/lost", "carrier/ready-timeout", "transport/offline",
+             "transport/timeout", "transport/unreachable", "transport/failed", "carrier/connect-timeout":
             return "确认手机与主机在同一网络，且主机上的 DSH 正在运行。"
         default:
             return retryable ? "可以重试。" : nil

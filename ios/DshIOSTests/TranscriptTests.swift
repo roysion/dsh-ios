@@ -15,13 +15,20 @@ final class TranscriptTests: XCTestCase {
 
     // MARK: Frame builders
 
-    private func durableEvent(seq: Int, type: String, data: JSONValue) -> JSONValue {
-        .object([
+    private func durableEvent(
+        seq: Int,
+        type: String,
+        data: JSONValue,
+        surfaceOp: JSONValue? = nil
+    ) -> JSONValue {
+        var object: [String: JSONValue] = [
             "seq": .number(Double(seq)),
             "time": .number(1_700_000_000_000),
             "type": .string(type),
             "data": data,
-        ])
+        ]
+        if let surfaceOp { object["surfaceOp"] = surfaceOp }
+        return .object(object)
     }
 
     private func eventFrame(_ event: JSONValue) -> JSONValue {
@@ -215,5 +222,155 @@ final class TranscriptTests: XCTestCase {
         let model = makeModel()
         model.apply(.approval(ApprovalRequest(eventId: "e1", sessionId: "other-session", toolName: "bash")))
         XCTAssertTrue(model.pendingApprovals.isEmpty)
+    }
+
+    // MARK: One row per run of tool calls
+
+    private func toolPair(seq: Int, callId: String) -> [JSONValue] {
+        [
+            durableEvent(seq: seq, type: "tool/call", data: .object([
+                "callId": .string(callId),
+                "name": .string("bash"),
+                "arguments": .string(#"{"command":"ls"}"#),
+            ])),
+            durableEvent(seq: seq + 1, type: "tool/result", data: .object([
+                "message": .object([
+                    "toolCallId": .string(callId),
+                    "content": .array([.object(["type": .string("text"), "text": .string("ok")])]),
+                ]),
+            ])),
+        ]
+    }
+
+    func testARunOfBashCallsIsOneRow() {
+        let model = makeModel()
+        var events: [JSONValue] = [userMessage(seq: 1, text: "go")]
+        events += toolPair(seq: 2, callId: "c1")
+        events += toolPair(seq: 4, callId: "c2")
+        events += toolPair(seq: 6, callId: "c3")
+        model.apply(followFrame: snapshot(cursor: 6, events: events))
+
+        XCTAssertEqual(model.items.filter { $0.role == .tool }.count, 3)
+        XCTAssertEqual(model.rows.count, 2, "one user row plus one folded tool row")
+        guard case .tools(let group)? = model.rows.last else {
+            return XCTFail("a run of tool calls must fold into one row")
+        }
+        XCTAssertEqual(group.count, 3)
+        XCTAssertEqual(group.map(\.toolName), ["bash", "bash", "bash"])
+        XCTAssertEqual(group.map(\.toolStatus), [.succeeded, .succeeded, .succeeded])
+    }
+
+    func testACommittedToolCallLeavesTheDraft() {
+        let model = makeModel()
+        model.apply(followFrame: snapshot(cursor: 0, events: []))
+        model.apply(followFrame: streamFrame(.object([
+            "type": .string("start"),
+            "attemptId": .string("attempt-1"),
+            "revision": .number(3),
+            "turn": .number(1),
+            "step": .number(1),
+            "startedAfterSeq": .number(0),
+        ])))
+        model.apply(followFrame: chunkFrame(
+            attemptId: "attempt-1",
+            revision: 4,
+            index: 0,
+            chunk: .object([
+                "type": .string("tool-call-delta"),
+                "index": .number(0),
+                "id": .string("call-1"),
+                "name": .string("bash"),
+                "argumentsDelta": .string("{}"),
+            ])))
+        XCTAssertEqual(model.stream.toolCalls.count, 1)
+
+        // The durable call lands while the attempt is still open: it must leave the
+        // draft, or the same call is drawn twice.
+        model.apply(followFrame: eventFrame(durableEvent(seq: 1, type: "tool/call", data: .object([
+            "callId": .string("call-1"),
+            "name": .string("bash"),
+            "arguments": .string("{}"),
+        ]))))
+        XCTAssertEqual(model.items.filter { $0.role == .tool }.count, 1)
+        XCTAssertTrue(model.stream.toolCalls.isEmpty)
+    }
+
+    // MARK: Parity with what DSH shows
+
+    func testDSHHiddenEntriesAreNotRows() {
+        let model = makeModel()
+        // Injected context (a skill body, AGENTS.md, a notice) arrives as a
+        // user-role message; DSH draws it in its folded process area, not as a bubble.
+        let injected = durableEvent(seq: 1, type: "user/message", data: .object([
+            "content": .array([.object(["type": .string("text"), "text": .string("AGENTS.md contents")])]),
+            "source": .object(["kind": .string("instructions")]),
+        ]))
+        // A replacement-surface message rewrote history instead of appending to it.
+        let replaced = durableEvent(seq: 2, type: "user/message", data: .object([
+            "content": .array([.object(["type": .string("text"), "text": .string("rewritten")])]),
+            "source": .object(["kind": .string("user")]),
+        ]), surfaceOp: .object(["op": .string("replace"), "startSeq": .number(1), "endSeq": .number(1)]))
+        // A settled assistant message whose only blocks were empty has nothing to show.
+        let emptyAssistant = durableEvent(seq: 3, type: "assistant/message", data: .object([
+            "turn": .number(1),
+            "step": .number(1),
+            "message": .object(["content": .array([])]),
+        ]))
+        model.apply(followFrame: snapshot(cursor: 3, events: [injected, replaced, emptyAssistant]))
+
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertTrue(model.rows.isEmpty)
+    }
+
+    func testTurnEndNoticesMatchDSH() {
+        func items(for reason: JSONValue) -> [ChatItem] {
+            let model = makeModel()
+            model.apply(followFrame: snapshot(cursor: 1, events: [
+                durableEvent(seq: 1, type: "turn/end", data: .object(["reason": reason])),
+            ]))
+            return model.items
+        }
+
+        XCTAssertTrue(
+            items(for: .object(["kind": .string("blocked")])).isEmpty,
+            "a turn the safety policy blocked has no row in DSH")
+        XCTAssertTrue(
+            items(for: .object([
+                "kind": .string("aborted"),
+                "reason": .object(["kind": .string("user")]),
+            ])).isEmpty,
+            "a plain stop is the user's own doing and DSH shows nothing for it")
+        XCTAssertEqual(
+            items(for: .object([
+                "kind": .string("aborted"),
+                "reason": .object(["kind": .string("hook"), "reason": .string("deepseek-account/signed-out")]),
+            ])).count,
+            1,
+            "a sign-out is the one aborted ending DSH explains")
+        XCTAssertEqual(items(for: .object(["kind": .string("interrupted")])).count, 1)
+        XCTAssertEqual(
+            items(for: .object([
+                "kind": .string("error"),
+                "error": .object(["message": .string("boom")]),
+            ])).first?.text,
+            "boom")
+    }
+
+    func testARetriedAttemptReplacesTheStepRow() {
+        let model = makeModel()
+        func assistant(seq: Int, text: String) -> JSONValue {
+            durableEvent(seq: seq, type: "assistant/message", data: .object([
+                "turn": .number(1),
+                "step": .number(1),
+                "message": .object([
+                    "content": .array([.object(["type": .string("text"), "text": .string(text)])]),
+                ]),
+            ]))
+        }
+        model.apply(followFrame: snapshot(cursor: 1, events: [assistant(seq: 1, text: "first try")]))
+        model.apply(followFrame: eventFrame(assistant(seq: 2, text: "second try")))
+
+        XCTAssertEqual(model.items.count, 1, "`${turn}:${step}` is one row, not two")
+        XCTAssertEqual(model.items.first?.text, "second try")
     }
 }

@@ -182,16 +182,14 @@ export async function handleClientRoute(app, req, res, url) {
     }
     if (method === 'POST' && url.pathname === '/ios/auth/renew') {
       const body = await readJsonBody(req, app.config.maxBodyBytes)
-      const record = app.store.findByToken(body.deviceToken)
-      if (record === undefined) throw new AccessError(401, 'UNAUTHENTICATED', 'the device token is unknown, revoked or expired')
+      const record = requireDevice(app, body)
       const session = app.sessions.issue(record.id)
       sendJson(res, 200, { sessionToken: session.token, sessionExpiresAt: session.expiresAt, deviceExpiresAt: record.expiresAt })
       return
     }
     if (method === 'POST' && url.pathname === '/ios/auth/probe') {
       const body = await readJsonBody(req, app.config.maxBodyBytes)
-      const record = app.store.findByToken(body.deviceToken)
-      if (record === undefined) throw new AccessError(401, 'UNAUTHENTICATED', 'the device token is unknown, revoked or expired')
+      const record = requireDevice(app, body)
       sendJson(res, 200, { ok: true, instanceId: app.config.instanceId, deviceId: record.id, deviceExpiresAt: record.expiresAt })
       return
     }
@@ -218,6 +216,27 @@ export async function handleClientRoute(app, req, res, url) {
     app.logger.warn('ios-access: client request failed', error)
     sendError(res, 500, 'INTERNAL', 'the request failed')
   }
+}
+
+/**
+ * The device a `renew`/`probe` body names, or a 401 that says *why* it is unusable.
+ *
+ * `renew` used to answer one `UNAUTHENTICATED` for "unknown", "revoked" and
+ * "expired" alike, so the phone could not tell a Host that merely restarted (its
+ * session table is in memory) from a device the user really has to pair again —
+ * and every "please pair" prompt after a relaunch came out of that ambiguity.
+ * @param {object} app - plugin runtime state.
+ * @param {any} body - parsed request body.
+ * @returns {Record<string, any>} the usable device record.
+ */
+function requireDevice(app, body) {
+  const { record, reason } = app.store.inspectToken(body.deviceToken)
+  if (reason === 'revoked') throw new AccessError(401, 'DEVICE_REVOKED', 'this device was revoked on the Host; pair again')
+  if (reason === 'expired') throw new AccessError(401, 'DEVICE_EXPIRED', 'the device registration expired; pair again')
+  if (record === undefined || reason !== 'ok') {
+    throw new AccessError(401, 'DEVICE_UNKNOWN', 'the device token is not registered on this Host')
+  }
+  return record
 }
 
 /**

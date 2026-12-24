@@ -429,8 +429,15 @@ public final class MuxSocket: MuxStreaming, @unchecked Sendable {
         var failure = DshError.transport(error, context: "remote.mux")
         if let http = task.response as? HTTPURLResponse,
            http.statusCode == 401 || http.statusCode == 403 {
-            failure = .needsPairing(
-                code: http.statusCode == 403 ? "FORBIDDEN" : DshError.Code.unauthenticated,
+            // A refused upgrade is almost always a session the plugin no longer
+            // knows (its session table is in memory, so a plugin or DSH restart
+            // empties it) — not a revoked device. `connect()` renews before every
+            // attempt, so the supervisor's next generation mints a fresh session.
+            // Treating this as "needs pairing" pinned the host to 配对 forever
+            // after one lost race, which is exactly what the Windows report said.
+            failure = DshError(
+                code: DshError.Code.sessionExpired,
+                retryable: true,
                 message: "WebSocket upgrade refused (HTTP \(http.statusCode))")
         }
         logger?("mux: socket lost: \(failure)")

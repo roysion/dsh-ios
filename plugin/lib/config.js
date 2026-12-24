@@ -9,7 +9,7 @@
 
 import { createHash } from 'node:crypto'
 import { isIP } from 'node:net'
-import { join, resolve } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 
 import { sanitizeHostLabel } from './netinfo.js'
 import { isPrivateLanAddress, MAX_LISTENERS, PROFILE_MODES, resolveProfile } from './proxyprofile.js'
@@ -144,6 +144,24 @@ function resolveTrustedAuthorities(value) {
 }
 
 /**
+ * The Host's stable identity, derived from its state directory.
+ *
+ * The path is normalized before hashing because Windows is case-insensitive and
+ * accepts both separators: `C:\Dsh` and `c:/dsh` are the same directory but two
+ * different hashes, and a changed identity makes every paired phone report
+ * 「主机身份已变化」and ask to pair again. On POSIX paths `resolve` already returns
+ * the canonical spelling, so the value does not move there.
+ * @param {string} stateDir - resolved state directory.
+ * @returns {string} 16 hex characters.
+ */
+function deriveInstanceId(stateDir) {
+  let normalized = resolve(stateDir)
+  if (normalized.length > 1 && normalized.endsWith(sep)) normalized = normalized.slice(0, -1)
+  if (process.platform === 'win32') normalized = normalized.replace(/\\/gu, '/').toLowerCase()
+  return createHash('sha256').update(normalized).digest('hex').slice(0, 16)
+}
+
+/**
  * Validate and normalize the plugin's row configuration.
  * @param {unknown} raw - configuration as the loader validated it (or test input).
  * @returns {Readonly<object>} resolved configuration, including derived paths and instanceId.
@@ -244,7 +262,7 @@ export function resolveConfig(raw) {
     devicesDir: join(stateDir, 'devices'),
     pairingFile: join(stateDir, 'pairing.json'),
     settingsFile: join(stateDir, 'settings.json'),
-    instanceId: createHash('sha256').update(stateDir).digest('hex').slice(0, 16),
+    instanceId: deriveInstanceId(stateDir),
     listenHost: resolvedListenHost,
     listenPort,
     lanMode: profile.mode === 'lan' && !profile.loopback,

@@ -195,6 +195,53 @@ public struct ChatItem: Identifiable, Equatable, Sendable {
     }
 }
 
+/// One line of the transcript: a single item, or a run of tool calls folded
+/// together.
+///
+/// The grouping lives here rather than in the view because it is a pass over the
+/// whole transcript: doing it on every `ChatView.body` evaluation made typing in
+/// the composer cost O(transcript) per keystroke. `HostChatModel` computes it
+/// once per `items` rebuild and the view just iterates the result.
+public enum ChatRow: Identifiable, Equatable {
+    case item(ChatItem)
+    /// Consecutive tool calls, folded into one row.
+    case tools([ChatItem])
+
+    public var id: String {
+        switch self {
+        case .item(let item):
+            return item.id
+        // Keyed by the first call so the row (and its expanded state) survives the
+        // group growing while the turn streams.
+        case .tools(let items):
+            return "tools:" + (items.first?.id ?? "-")
+        }
+    }
+
+    /// Folds runs of consecutive `.tool` items into one row.
+    /// @param items - the transcript in order.
+    /// @returns the rows to render.
+    public static func group(_ items: [ChatItem]) -> [ChatRow] {
+        var rows: [ChatRow] = []
+        var pending: [ChatItem] = []
+        func flush() {
+            guard !pending.isEmpty else { return }
+            rows.append(pending.count == 1 ? .item(pending[0]) : .tools(pending))
+            pending.removeAll(keepingCapacity: true)
+        }
+        for item in items {
+            if item.role == .tool {
+                pending.append(item)
+            } else {
+                flush()
+                rows.append(.item(item))
+            }
+        }
+        flush()
+        return rows
+    }
+}
+
 /// One todo entry carried by the transcript.
 public struct TodoItem: Identifiable, Equatable, Sendable {
     public let id: String
@@ -215,14 +262,32 @@ struct SessionLogEvent: Identifiable, Equatable, Sendable {
     let time: Date?
     let type: String
     let data: JSONValue
+    /// Where this event sits on the conversation surface.
+    ///
+    /// `"append"` adds a row at the tail; `{op: "replace" | "clear"}` rewrites
+    /// earlier rows instead of adding one. DSH only renders append events (its
+    /// `isAppendSurfaceEvent`), and the Host sends every event to the phone
+    /// unfiltered, so this is the phone's job.
+    let surfaceOp: JSONValue?
 
     var id: Int { seq }
 
-    init(seq: Int, time: Date?, type: String, data: JSONValue) {
+    /// Whether this event contributes a new row (DSH's `isAppendSurfaceEvent`).
+    ///
+    /// A missing `surfaceOp` counts as append: log-only event types and older Hosts
+    /// do not carry one, and dropping those would empty the transcript.
+    var isAppendSurface: Bool {
+        guard let surfaceOp else { return true }
+        if let text = surfaceOp.stringValue { return text == "append" }
+        return false
+    }
+
+    init(seq: Int, time: Date?, type: String, data: JSONValue, surfaceOp: JSONValue? = nil) {
         self.seq = seq
         self.time = time
         self.type = type
         self.data = data
+        self.surfaceOp = surfaceOp
     }
 
     /// Decodes `{"seq":…, "time":…, "type":…, "data":{…}}`; `nil` without a seq.
@@ -232,6 +297,7 @@ struct SessionLogEvent: Identifiable, Equatable, Sendable {
         self.time = json.date("time")
         self.type = json.string("type") ?? ""
         self.data = json["data"] ?? .object([:])
+        self.surfaceOp = json["surfaceOp"]
     }
 }
 
@@ -355,6 +421,8 @@ public final class HostChatModel: ObservableObject, ChatModel {
 
     @Published public private(set) var sessions: [SessionSummary]
     @Published public private(set) var items: [ChatItem]
+    /// ``items`` folded into renderable rows (see ``ChatRow/group(_:)``).
+    @Published public private(set) var rows: [ChatRow]
     @Published public private(set) var pendingApprovals: [ApprovalRequest]
     @Published public private(set) var pendingQuestions: [QuestionRequest]
     @Published public private(set) var isStreaming: Bool
@@ -384,6 +452,12 @@ public final class HostChatModel: ObservableObject, ChatModel {
     /// `callId` → the tool call's `arguments` text, so an approval prompt can show
     /// what it is asking about (the Host's approval event carries no command).
     private var toolArgumentsByCallId: [String: String] = [:]
+    /// Tool calls the transcript already holds a durable row for.
+    ///
+    /// The live draft keeps streaming a tool call until the attempt commits, so
+    /// once `tool/call` lands the same call would be drawn twice — once from the
+    /// draft, once from the log. Draft calls whose `callId` is in here are dropped.
+    private var durableCallIds: Set<String> = []
     private var questionsByEvent: [String: QuestionRequest] = [:]
     private var policyTools: Set<String> = []
     private var allowSessionAll = false
@@ -456,6 +530,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
         self.session = session
         self.sessions = session.sessions
         self.items = []
+        self.rows = []
         self.pendingApprovals = []
         self.pendingQuestions = []
         self.isStreaming = false
@@ -877,6 +952,11 @@ public final class HostChatModel: ObservableObject, ChatModel {
             setStreaming(true)
             rebuildItems()
         case "chunk":
+            // Replay guard. `$events` re-delivers a burst after a reconnect, and by
+            // then the durable `assistant/message` may already own the row: accepting
+            // an older chunk revived the draft on top of a committed message, which
+            // drew the same text and the same tool call twice.
+            guard revision >= (assistantRevision ?? -1) else { return }
             var current = draft ?? Draft(
                 attemptId: attemptId,
                 turn: 0,
@@ -887,18 +967,10 @@ public final class HostChatModel: ObservableObject, ChatModel {
                 reasoning: "",
                 streaming: true,
                 toolCalls: [])
-            if current.attemptId != attemptId {
-                current = Draft(
-                    attemptId: attemptId,
-                    turn: 0,
-                    step: 0,
-                    startedAfterSeq: -1,
-                    nextIndex: 0,
-                    text: "",
-                    reasoning: "",
-                    streaming: true,
-                    toolCalls: [])
-            }
+            // A chunk for a different attempt than the one on screen is a late frame
+            // from the previous attempt; inventing a draft for it drew a second copy
+            // of an already-committed reply.
+            guard current.attemptId == attemptId else { return }
             let index = object["index"]?.intValue ?? 0
             guard index >= current.nextIndex else { return }
             current.nextIndex = index + 1
@@ -970,7 +1042,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
         }
         var toolRows: [ChatItem] = []
         toolRows.reserveCapacity(draft.toolCalls.count)
-        for tool in draft.toolCalls {
+        for tool in draft.toolCalls where tool.id.isEmpty || !durableCallIds.contains(tool.id) {
             toolRows.append(ChatItem(
                 id: "draft-tool:\(draft.attemptId):\(tool.index)",
                 role: .tool,
@@ -1001,16 +1073,57 @@ public final class HostChatModel: ObservableObject, ChatModel {
     private func rebuildItems() {
         var built: [ChatItem] = []
         var toolRowByCallId: [String: Int] = [:]
+        /// `turn:step` → the index of the assistant row for that step.
+        ///
+        /// DSH keys an assistant step by `${turn}:${step}`, and a retried attempt
+        /// replaces the earlier one instead of adding a second row. Keying the same
+        /// way is also what keeps a step's tool calls consecutive, which is what
+        /// makes them fold into one row.
+        var assistantRowByStep: [String: Int] = [:]
         toolArgumentsByCallId.removeAll(keepingCapacity: true)
+        durableCallIds.removeAll(keepingCapacity: true)
         for seq in log.keys.sorted() {
             guard let event = log[seq] else { continue }
             switch event.type {
             case "user/message":
-                built.append(Self.userItem(event))
+                // DSH draws a bubble only for human input; instructions, skill
+                // bodies, file-change notices, retry triggers and compaction
+                // checkpoints are process context (they live in its folded process
+                // area). A replacement-surface message rewrote history instead of
+                // appending, so it is not a new row either.
+                guard event.isAppendSurface else { continue }
+                let source = event.data.object("source")?["kind"]?.stringValue ?? "user"
+                guard source == "user" else { continue }
+                let userRow = Self.userItem(event)
+                guard !userRow.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || !userRow.attachments.isEmpty else { continue }
+                built.append(userRow)
             case "assistant/message":
-                built.append(Self.assistantItem(event))
+                guard event.isAppendSurface else { continue }
+                let assistantRow = Self.assistantItem(event)
+                // DSH hides a settled message with nothing to show (every block was
+                // an empty text/reasoning or a tool call). An interrupted message
+                // stays visible, because that is what explains the turn ending.
+                guard Self.hasVisibleContent(assistantRow, data: event.data) else { continue }
+                // `${turn}:${step}` is DSH's assistant-step identity; a Host that
+                // omits them keeps one row per message.
+                let key: String
+                if let turn = event.data.int("turn"), let step = event.data.int("step") {
+                    key = "\(turn):\(step)"
+                } else {
+                    key = "seq:\(event.seq)"
+                }
+                if let index = assistantRowByStep[key], index < built.count {
+                    // A retried attempt: the last settlement for a step wins, exactly
+                    // like DSH's `${turn}:${step}` node.
+                    built[index] = assistantRow
+                } else {
+                    assistantRowByStep[key] = built.count
+                    built.append(assistantRow)
+                }
             case "tool/call":
                 let callId = event.data.string("callId") ?? ""
+                if !callId.isEmpty { durableCallIds.insert(callId) }
                 let status = toolStatus(for: event)
                 built.append(Self.toolCallItem(event, status: status))
                 toolRowByCallId[callId] = built.count - 1
@@ -1018,6 +1131,7 @@ public final class HostChatModel: ObservableObject, ChatModel {
                     toolArgumentsByCallId[callId] = arguments
                 }
             case "tool/result":
+                guard event.isAppendSurface else { continue }
                 let message = event.data.object("message") ?? [:]
                 let callId = message["toolCallId"]?.stringValue ?? ""
                 guard let index = toolRowByCallId[callId], index < built.count else { continue }
@@ -1040,6 +1154,10 @@ public final class HostChatModel: ObservableObject, ChatModel {
             }
         }
         items = built
+        // Grouped once here, not in `body`: the fold is O(transcript) and the view
+        // re-evaluates for reasons that have nothing to do with the transcript
+        // (keystrokes, focus, scroll state).
+        rows = ChatRow.group(built)
         // The live attempt never lives in `items`; it goes to its own observable.
         publishDraft()
     }
@@ -1106,6 +1224,27 @@ public final class HostChatModel: ObservableObject, ChatModel {
             isFinalAnswer: source["kind"]?.stringValue == "model" && !text.isEmpty)
     }
 
+    /// Whether a settled assistant message has anything to draw.
+    ///
+    /// Mirrors DSH's `hasVisibleContent`: a text or reasoning block counts only when
+    /// it is not blank, a tool-call block never counts (the tool row shows that),
+    /// and any other block (an image, a file receipt) does. An interrupted message is
+    /// kept even when empty, because it is the only thing that explains the turn
+    /// stopping.
+    /// @param item - the row built from the event.
+    /// @param data - the event's `data`.
+    /// @returns true when the row should be rendered.
+    private static func hasVisibleContent(_ item: ChatItem, data: JSONValue) -> Bool {
+        if item.interrupted { return true }
+        if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if !item.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        let content = (data.object("message") ?? [:])["content"]?.arrayValue ?? []
+        return content.contains { part in
+            let type = part.string("type") ?? ""
+            return type != "text" && type != "reasoning" && type != "tool-call"
+        }
+    }
+
     private static func toolCallItem(_ event: SessionLogEvent, status: ChatItem.Status) -> ChatItem {
         let callId = event.data.string("callId") ?? ""
         return ChatItem(
@@ -1124,18 +1263,25 @@ public final class HostChatModel: ObservableObject, ChatModel {
         let kind = reason["kind"]?.stringValue ?? ""
         let text: String
         switch kind {
-        case "completed":
+        // DSH draws no row for a completed, blocked or forked turn: the ends worth
+        // a line are the failures and the interruptions. Rendering them anyway put
+        // an extra notice under every turn that hit the safety policy.
+        case "completed", "blocked", "forked":
             return nil
         case "aborted":
-            text = "Stopped"
+            // A plain stop is the user's own doing, and DSH shows nothing for it.
+            // The one aborted ending it does show is a sign-out, which the user
+            // cannot infer from anything else on screen.
+            let hook = reason["reason"]?.objectValue ?? [:]
+            guard hook["kind"]?.stringValue == "hook",
+                  hook["reason"]?.stringValue == "deepseek-account/signed-out" else { return nil }
+            text = "已退出 DeepSeek 账号，这一轮停止。"
         case "error":
-            text = reason["error"]?.objectValue?["message"]?.stringValue ?? "The turn failed"
+            text = reason["error"]?.objectValue?["message"]?.stringValue ?? "这一轮出错了。"
         case "max-tokens":
-            text = "Output token limit reached"
-        case "blocked":
-            text = "Turn blocked"
+            text = "回复达到长度上限，可以继续让它说下去。"
         case "interrupted":
-            text = "Turn interrupted"
+            text = "DSH 进程在这一轮结束前退出了。"
         default:
             return nil
         }
@@ -1740,7 +1886,12 @@ public final class HostStore: ObservableObject {
     /// The connection owner for one host (created once, then reused).
     public func session(for host: HostRef) -> HostSession {
         if let existing = sessionsByHost[host.id] { return existing }
-        let created = HostSession(host: host, credential: credential(for: host))
+        let created = HostSession(
+            host: host,
+            credential: credential(for: host),
+            // The Keychain can refuse a read right after launch; the session asks
+            // again on every connect rather than staying「需配对」forever.
+            credentialProvider: { [weak self] in self?.credential(for: host) })
         sessionsByHost[host.id] = created
         sessionSubscriptions[host.id] = created.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
@@ -1798,13 +1949,26 @@ public final class HostStore: ObservableObject {
         // `status(for:)` runs on the render path (twice per host row per pass) and
         // a Keychain read is synchronous IPC. The credential only changes on
         // pair / renew / revoke / delete, and those invalidate this cache.
-        let loaded = (try? credentials.load(origin: url)) ?? nil
-        if let loaded {
-            credentialCache[key] = loaded
-        } else {
-            credentialCacheMisses.insert(key)
+        do {
+            let loaded = try credentials.load(origin: url)
+            if let loaded {
+                credentialCache[key] = loaded
+            } else {
+                // A genuine "there is no item": safe to remember.
+                credentialCacheMisses.insert(key)
+            }
+            return loaded
+        } catch {
+            // The Keychain refused the read this time — the device was still locked
+            // right after launch, or the item was in an access state the app cannot
+            // use yet. Remembering that as "this host is not paired" pinned the host
+            // to 需配对 for the rest of the process lifetime, which is what "reopen
+            // the app and it asks me to pair again" actually was.
+            DiagnosticsLog.shared.record(
+                "auth",
+                "keychain read failed for \(key): \(error.localizedDescription)")
+            return nil
         }
-        return loaded
     }
 
     /// Forgets cached credentials so the next read goes back to the Keychain.

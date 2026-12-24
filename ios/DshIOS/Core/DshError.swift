@@ -16,6 +16,10 @@ public struct DshError: Error, Equatable, Sendable, LocalizedError, CustomString
         // Client-side failures.
         public static let needsPairing = "needs-pairing"
         public static let unauthenticated = "UNAUTHENTICATED"
+        /// The session token was refused, but the device token may still mint a
+        /// new one. Distinct from ``unauthenticated`` on purpose: a bare 401 is
+        /// not proof that the user has to pair again.
+        public static let sessionExpired = "auth/session-expired"
         public static let forbidden = "FORBIDDEN"
         public static let endpointUnavailable = "endpoint_unavailable"
         public static let methodNotAllowed = "METHOD_NOT_ALLOWED"
@@ -75,8 +79,14 @@ public struct DshError: Error, Equatable, Sendable, LocalizedError, CustomString
     public var needsPairing: Bool {
         if code == Code.needsPairing { return true }
         switch code {
-        case Code.unauthenticated, Code.pairingClosed, Code.pairingInvalidCode,
-             "PEER_IDENTITY_MISMATCH", "IDENTITY_MISMATCH", "PAIRING_EXPIRED":
+        // `UNAUTHENTICATED` used to be in this set, which made every 401 — a stale
+        // session token, a plugin restart, a proxy answering for the wrong origin —
+        // tell the user to pair again. Only the device credential being refused is
+        // that, and `DeviceAuthClient.renewSession()` is the one place that can say
+        // so (see `DEVICE_*`).
+        case Code.pairingClosed, Code.pairingInvalidCode,
+             "PEER_IDENTITY_MISMATCH", "IDENTITY_MISMATCH", "PAIRING_EXPIRED",
+             "DEVICE_UNKNOWN", "DEVICE_REVOKED", "DEVICE_EXPIRED":
             return true
         default:
             return false
@@ -162,7 +172,7 @@ public extension DshError {
     }
 
     /// The Host refused this device's identity; the user must pair again.
-    static func needsPairing(code: String = Code.unauthenticated, message: String) -> DshError {
+    static func needsPairing(code: String = Code.needsPairing, message: String) -> DshError {
         DshError(code: code, retryable: false, message: message)
     }
 
@@ -183,12 +193,13 @@ public extension DshError {
         case 400:
             return DshError(code: Code.badRequest, message: detail ?? "bad request (\(endpoint))")
         case 401:
-            // Not retryable: the caller resolves the credential first (one silent
-            // renew, then pairing). Retrying the same rejected token just burns
-            // the follow loop's retries.
+            // Retryable on purpose: the session token expired, and the carrier
+            // renews it once and retries. Only a 401 *from* `/ios/auth/renew`
+            // means the device credential itself is gone, and that is upgraded
+            // where the renew happens (`DeviceAuthClient.performRenew`).
             return DshError(
-                code: Code.unauthenticated,
-                retryable: false,
+                code: Code.sessionExpired,
+                retryable: true,
                 message: detail ?? "unauthorized (\(endpoint))")
         case 403:
             // The plugin answers PAIRING_CLOSED / PAIRING_INVALID / identity
@@ -202,7 +213,14 @@ public extension DshError {
             if let detail, detail.contains("IDENTITY") || detail.contains("PEER_") {
                 return .needsPairing(code: "PEER_IDENTITY_MISMATCH", message: detail)
             }
-            return .needsPairing(code: Code.forbidden, message: detail ?? "forbidden (\(endpoint))")
+            // A plain 403 is a refusal this client cannot resolve by pairing (the
+            // plugin uses 403 for `UPGRADE_NOT_ALLOWED`); a renewed session or a
+            // reconnect may still work, so it stays retryable and does *not* send
+            // the user to the pairing flow.
+            return DshError(
+                code: "auth/forbidden",
+                retryable: true,
+                message: detail ?? "forbidden (\(endpoint))")
         case 404:
             return .endpointUnavailable(endpoint, status: status)
         case 405:

@@ -503,6 +503,9 @@ public actor DeviceAuthClient: DeviceAuth {
 
     private var cachedSession: AuthSession?
     private var renewal: Task<AuthSession, Error>?
+    /// The last failed renewal, so a dead host cannot make every foreground action
+    /// wait out a fresh timeout.
+    private var lastRenewFailure: (at: Date, error: DshError)?
 
     public init(
         credential: HostCredential,
@@ -529,9 +532,33 @@ public actor DeviceAuthClient: DeviceAuth {
         return URLSession(configuration: configuration)
     }
 
+    /// How long one `/ios/auth/renew` may take before the caller is told the host
+    /// is unreachable.
+    ///
+    /// Renewal gates the first request after a cold start and every reconnect, so
+    /// the waits add up: the field report was「操作失败 /ios/auth/renew: time out」
+    /// on the home screen, where a 30 s per-attempt timeout was long enough to look
+    /// like a freeze and to repeat on every reconnect backoff step.
+    static let renewTimeout: TimeInterval = 8
+    /// Minimum gap between two renewal attempts after a failure.
+    static let renewCooldown: TimeInterval = 2
+
     // MARK: DeviceAuth
 
     public func deviceId() async -> String { credential.deviceId }
+
+    /// Adopts a credential re-read from the Keychain.
+    ///
+    /// The session object for a host is created once and lives for the process, so
+    /// a credential that could not be read at that moment (the device was still
+    /// locked right after launch) has to be able to arrive afterwards; without this
+    /// the host stayed「需配对」until the app was relaunched.
+    /// @param credential - the freshly loaded credential.
+    func adopt(_ credential: HostCredential) {
+        self.credential = credential
+        cachedSession = nil
+        lastRenewFailure = nil
+    }
 
     public func currentSession() async -> AuthSession? {
         guard let cachedSession, cachedSession.isValid() else { return nil }
@@ -542,6 +569,12 @@ public actor DeviceAuthClient: DeviceAuth {
         if let renewal {
             return try await renewal.value
         }
+        // Fail fast inside the cooldown: a host that just timed out will time out
+        // again, and every foreground action used to pay for a fresh timeout.
+        if let lastRenewFailure,
+           Date().timeIntervalSince(lastRenewFailure.at) < DeviceAuthClient.renewCooldown {
+            throw lastRenewFailure.error
+        }
         let origin = self.origin
         let session = self.session
         let credential = self.credential
@@ -549,20 +582,38 @@ public actor DeviceAuthClient: DeviceAuth {
         // One in-flight renewal: a burst of 401s must not mint a burst of
         // sessions (the plugin rate-limits by source address).
         let task = Task<AuthSession, Error> {
-            try await DeviceAuthClient.performRenew(
-                origin: origin,
-                session: session,
-                credential: credential,
-                clientVersion: clientVersion)
+            var attempt = 0
+            while true {
+                do {
+                    return try await DeviceAuthClient.performRenew(
+                        origin: origin,
+                        session: session,
+                        credential: credential,
+                        clientVersion: clientVersion)
+                } catch {
+                    let failure = DshError.normalize(error)
+                    attempt += 1
+                    // One retry, only for a transient failure: a Wi-Fi → cellular
+                    // handover loses the first attempt and succeeds moments later,
+                    // and demanding a re-pair for that is exactly what made the app
+                    // ask for pairing again after being reopened.
+                    let transient = failure.retryable && !failure.needsPairing
+                    guard transient, attempt < 2 else { throw failure }
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
+            }
         }
         renewal = task
         defer { renewal = nil }
         do {
             let renewed = try await task.value
             cachedSession = renewed
+            lastRenewFailure = nil
             return renewed
         } catch {
-            throw DshError.normalize(error)
+            let failure = DshError.normalize(error)
+            lastRenewFailure = (Date(), failure)
+            throw failure
         }
     }
 
@@ -687,12 +738,22 @@ public actor DeviceAuthClient: DeviceAuth {
         credential: HostCredential,
         clientVersion: String
     ) async throws -> AuthSession {
-        let value = try await DeviceAuthClient.post(
-            origin: origin,
-            session: session,
-            path: "/ios/auth/renew",
-            body: .object(["deviceToken": .string(credential.deviceToken)]),
-            extraHeaders: [:])
+        let value: JSONValue
+        do {
+            value = try await DeviceAuthClient.post(
+                origin: origin,
+                session: session,
+                path: "/ios/auth/renew",
+                body: .object(["deviceToken": .string(credential.deviceToken)]),
+                extraHeaders: [:],
+                timeout: renewTimeout)
+        } catch let failure as DshError where failure.code == DshError.Code.sessionExpired {
+            // This endpoint answers 401 only when the *device* is unusable: an
+            // unknown, revoked or expired token. That is the one place a 401 really
+            // means "pair again", so it is upgraded here rather than for every 401
+            // in the app.
+            throw DeviceAuthClient.deviceRefusal(failure)
+        }
         guard let object = value.objectValue else {
             throw DshError.protocolFailure("/ios/auth/renew: response is not an object")
         }
@@ -703,6 +764,23 @@ public actor DeviceAuthClient: DeviceAuth {
             sessionToken: token,
             sessionExpiresAt: object.date("sessionExpiresAt"),
             deviceExpiresAt: object.date("deviceExpiresAt"))
+    }
+
+    /// Turns a refused renewal into the pairing error it really is.
+    ///
+    /// The plugin distinguishes the reasons in its answer body (`DEVICE_REVOKED`,
+    /// `DEVICE_UNKNOWN`, `DEVICE_EXPIRED`); the client keeps that code so the UI can
+    /// say which one happened.
+    /// @param failure - the 401 from `/ios/auth/renew`.
+    /// @returns the pairing error.
+    private static func deviceRefusal(_ failure: DshError) -> DshError {
+        for code in ["DEVICE_REVOKED", "DEVICE_UNKNOWN", "DEVICE_EXPIRED"]
+        where failure.message.contains(code) {
+            return DshError.needsPairing(code: code, message: failure.message)
+        }
+        return DshError.needsPairing(
+            code: DshError.Code.needsPairing,
+            message: failure.message)
     }
 
     /// One plugin call; `path` is an absolute path on the plugin listener.
@@ -726,7 +804,8 @@ public actor DeviceAuthClient: DeviceAuth {
         session: URLSession,
         path: String,
         body: JSONValue,
-        extraHeaders: [String: String]
+        extraHeaders: [String: String],
+        timeout: TimeInterval? = nil
     ) async throws -> JSONValue {
         try await send(
             method: "POST",
@@ -734,7 +813,8 @@ public actor DeviceAuthClient: DeviceAuth {
             session: session,
             path: path,
             body: body,
-            extraHeaders: extraHeaders)
+            extraHeaders: extraHeaders,
+            timeout: timeout)
     }
 
     private static func send(
@@ -743,12 +823,14 @@ public actor DeviceAuthClient: DeviceAuth {
         session: URLSession,
         path: String,
         body: JSONValue?,
-        extraHeaders: [String: String]
+        extraHeaders: [String: String],
+        timeout: TimeInterval? = nil
     ) async throws -> JSONValue {
         guard let url = URL(string: OriginKey.normalized(origin) + path) else {
             throw DshError(code: DshError.Code.pairingInvalid, message: "invalid origin \(origin)")
         }
         var request = URLRequest(url: url)
+        if let timeout { request.timeoutInterval = timeout }
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")

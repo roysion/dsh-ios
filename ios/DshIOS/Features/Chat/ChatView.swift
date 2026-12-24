@@ -89,10 +89,13 @@ struct ChatView: View {
     @EnvironmentObject private var store: HostStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var draft = ""
-    @State private var sendFailure: DshError?
-    @State private var loadFailure: DshError?
-    @State private var attachmentFailure: String?
+    /// A failure that belongs to the screen rather than to one send (a load, a
+    /// host rename). The composer shows it above the field, next to its own.
+    ///
+    /// The draft text and the send state deliberately live in ``ChatComposer``: a
+    /// keystroke used to invalidate this whole screen, transcript included, which
+    /// is why typing froze on a long conversation.
+    @State private var screenFailure: DshError?
     @State private var isAtBottom = true
     /// Whether the *reader* left the tail.
     ///
@@ -102,7 +105,6 @@ struct ChatView: View {
     /// stopped a fast reply from following the tail at all, so a drag is what sets
     /// this — and only reaching the bottom again clears it.
     @State private var userScrolledUp = false
-    @State private var isSubmitting = false
     @State private var didLoad = false
     @State private var didApplyDefaultSelection = false
     /// Bumped from outside the `ScrollViewReader` (keyboard, send) to ask it to
@@ -120,7 +122,6 @@ struct ChatView: View {
     /// preference handler in `transcript`).
     @State private var didPinToTail = false
     @AppStorage(ChatDisplayPreference.showsReasoningKey) private var showsReasoning = true
-    @FocusState private var composerFocused: Bool
 
     // MARK: Body
 
@@ -144,15 +145,6 @@ struct ChatView: View {
             headerStrip
         }
         .task { await firstAppearance() }
-        .task(id: isSubmitting) {
-            // Watchdog: `isSending`/`isSubmitting` are cleared when `send` returns,
-            // and a send that never returns used to disable the composer for good.
-            guard isSubmitting else { return }
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
-            guard isSubmitting else { return }
-            isSubmitting = false
-            model.abortStuckSend()
-        }
         // Tapping the composer used to force a scroll to the tail while the
         // keyboard was animating in. The `LazyVStack` had not re-realised its rows
         // at that point, so the transcript could come back blank. The composer
@@ -184,7 +176,14 @@ struct ChatView: View {
     private var conversation: some View {
         VStack(spacing: 0) {
             transcript
-            composerRegion
+            // The composer owns the draft text, so a keystroke redraws this strip
+            // and not the transcript above it.
+            ChatComposer(
+                model: model,
+                screenFailure: $screenFailure,
+                onRetryScreen: { retryScreen() },
+                onShowModelPicker: { openModelPicker() },
+                onSent: { requestPin() })
         }
     }
 
@@ -280,8 +279,10 @@ struct ChatView: View {
                 emptyConversation
             }
         } else {
-            ForEach(transcriptEntries) { entry in
-                switch entry {
+            // `model.rows` is the transcript already folded into rows by the
+            // model, so this body pass does no per-item work at all.
+            ForEach(model.rows) { chatRow in
+                switch chatRow {
                 case .item(let item):
                     row(for: item)
                 case .tools(let items):
@@ -298,48 +299,6 @@ struct ChatView: View {
     /// instead of everything above; it draws nothing while no turn is running.
     private var liveDraftRow: some View {
         ChatLiveDraftRow(stream: model.stream, showsReasoning: showsReasoning)
-    }
-
-    /// One line of the transcript.
-    ///
-    /// A run of consecutive tool calls is folded into **one** row: an agent turn
-    /// that runs a dozen bash commands is one step of work, not a dozen separate
-    /// messages to scroll past. A single call stays an ordinary row, so nothing
-    /// changes for the common case.
-    private enum TranscriptEntry: Identifiable {
-        case item(ChatItem)
-        case tools([ChatItem])
-
-        var id: String {
-            switch self {
-            case .item(let item):
-                return item.id
-            // Keyed by the first call so the row (and its expanded state) survives
-            // the group growing while the turn streams.
-            case .tools(let items):
-                return "tools:" + (items.first?.id ?? "-")
-            }
-        }
-    }
-
-    private var transcriptEntries: [TranscriptEntry] {
-        var entries: [TranscriptEntry] = []
-        var pending: [ChatItem] = []
-        func flush() {
-            guard !pending.isEmpty else { return }
-            entries.append(pending.count == 1 ? .item(pending[0]) : .tools(pending))
-            pending.removeAll(keepingCapacity: true)
-        }
-        for item in model.items {
-            if item.role == .tool {
-                pending.append(item)
-            } else {
-                flush()
-                entries.append(.item(item))
-            }
-        }
-        flush()
-        return entries
     }
 
     private var loadingRows: some View {
@@ -475,148 +434,6 @@ struct ChatView: View {
         }
     }
 
-    // MARK: Composer
-
-    private var composerRegion: some View {
-        VStack(alignment: .leading, spacing: DshSpacing.s) {
-            if let error = visibleError {
-                ErrorBanner(
-                    error: error,
-                    onRetry: { retry() },
-                    onDismiss: { dismissError() }
-                )
-                .transition(.opacity)
-            }
-            if let attachmentFailure {
-                ChatInlineWarning(text: attachmentFailure) {
-                    self.attachmentFailure = nil
-                }
-            }
-            if !model.attachments.isEmpty {
-                AttachmentStrip(attachments: $model.attachments, isEnabled: !model.isSending)
-            }
-            HStack(spacing: DshSpacing.s) {
-                modelChip
-                Spacer(minLength: 0)
-            }
-            composerBar
-        }
-        .padding(.horizontal, DshSpacing.l)
-        .padding(.top, DshSpacing.s)
-        .padding(.bottom, DshSpacing.s)
-        .background(.regularMaterial)
-        .overlay(alignment: .top) {
-            DshColor.hairline.frame(height: DshMetrics.hairline)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("输入区")
-    }
-
-    private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: DshSpacing.s) {
-            AttachmentPicker(
-                attachments: $model.attachments,
-                isEnabled: !model.isSending,
-                onError: { message in attachmentFailure = message }
-            )
-
-            TextField("给主机发消息…", text: $draft, axis: .vertical)
-                .font(DshFont.body)
-                .lineLimit(1...6)
-                .focused($composerFocused)
-                .textFieldStyle(.plain)
-                .padding(.horizontal, DshSpacing.m)
-                .padding(.vertical, 9)
-                .background(DshColor.well)
-                .clipShape(RoundedRectangle(cornerRadius: DshRadius.xl, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: DshRadius.xl, style: .continuous)
-                        .strokeBorder(DshColor.hairline, lineWidth: 1)
-                )
-                .accessibilityLabel("消息输入框")
-                .accessibilityHint("输入消息后点发送。生成过程中发送会排队")
-
-            if model.isStreaming {
-                Button {
-                    stopStreaming()
-                } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 30, weight: .regular))
-                        .foregroundColor(DshColor.danger)
-                        .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("停止生成")
-                .accessibilityHint("中断这一轮，已经生成的内容会保留")
-            }
-
-            Button {
-                submit()
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 30, weight: .regular))
-                    .foregroundColor(canSubmit ? DshColor.accent : DshColor.textTertiary)
-                    .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
-            }
-            .buttonStyle(.plain)
-            .disabled(!canSubmit || isSubmitting)
-            .accessibilityLabel(model.isStreaming && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "排队发送"
-                : "发送")
-            .accessibilityHint(canSubmit ? "" : "先输入消息或添加附件")
-        }
-    }
-
-    /// The quick model switcher: one chip above the field, so the model in use is
-    /// always visible and one tap away — without leaving the conversation for
-    /// Settings, which only holds the *preferred* model anyway.
-    private var modelChip: some View {
-        Button {
-            modelChoiceFailure = nil
-            showsModelPicker = true
-            Task { await model.loadModelCatalog() }
-        } label: {
-            HStack(spacing: DshSpacing.xxs) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 11, weight: .semibold))
-                    .accessibilityHidden(true)
-                Text(modelLabel)
-                    .font(DshFont.caption)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-                    .accessibilityHidden(true)
-            }
-            .foregroundColor(model.isStreaming ? DshColor.textTertiary : DshColor.textSecondary)
-            .padding(.horizontal, DshSpacing.s)
-            .padding(.vertical, 4)
-            .background(DshColor.well)
-            .clipShape(Capsule(style: .continuous))
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(DshColor.hairline, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("切换模型，当前 \(modelLabel)")
-        .accessibilityHint(model.isStreaming
-            ? "生成过程中不能切换，等这一轮结束"
-            : "打开模型列表")
-    }
-
-    /// What the chip says: the catalog's display name when known, the raw id
-    /// otherwise, and a plain "默认模型" while the session has no selection.
-    private var modelLabel: String {
-        guard let selection = model.selectedModel else { return "默认模型" }
-        if let info = model.catalog?.groups
-            .flatMap({ $0.models })
-            .first(where: { $0.provider == selection.provider && $0.id == selection.model }) {
-            return info.name
-        }
-        return selection.model
-    }
-
     private func chooseModel(_ selection: ModelSelection) async {
         modelChoiceFailure = nil
         do {
@@ -640,7 +457,7 @@ struct ChatView: View {
             do {
                 try await store.rename(host, to: name)
             } catch {
-                sendFailure = DshError.normalize(error)
+                screenFailure = DshError.normalize(error)
             }
         }
     }
@@ -801,14 +618,6 @@ struct ChatView: View {
         }
     }
 
-    private var canSubmit: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty
-    }
-
-    private var visibleError: DshError? {
-        sendFailure ?? loadFailure ?? model.lastError
-    }
-
     // MARK: Scrolling
 
     private func updateTailState(maxY: CGFloat, viewportHeight: CGFloat) {
@@ -866,7 +675,7 @@ struct ChatView: View {
         do {
             try await model.load()
         } catch {
-            loadFailure = DshError.normalize(error)
+            screenFailure = DshError.normalize(error)
         }
         // The composer's model chip shows the catalog's display name rather than
         // a raw id, so the catalog is read once the transcript is up.
@@ -892,6 +701,223 @@ struct ChatView: View {
 
     // MARK: Actions
 
+    /// Retries what the screen-level banner is about: a failed load, or whatever
+    /// `model.lastError` is holding. Send failures are retried inside the composer,
+    /// which owns the text that failed to go out.
+    private func retryScreen() {
+        if screenFailure != nil {
+            screenFailure = nil
+            Task {
+                do {
+                    try await model.load()
+                } catch {
+                    screenFailure = DshError.normalize(error)
+                }
+                requestPin()
+            }
+        } else {
+            Task { await model.reload() }
+        }
+    }
+
+    private func dismissScreenError() {
+        if screenFailure != nil {
+            screenFailure = nil
+        } else {
+            model.dismissError()
+        }
+    }
+
+    /// Opens the quick model switcher (the sheet lives on this screen).
+    private func openModelPicker() {
+        modelChoiceFailure = nil
+        showsModelPicker = true
+        Task { await model.loadModelCatalog() }
+    }
+}
+
+// MARK: - Composer
+
+/// The input strip: error banner, attachment strip, model chip, field and buttons.
+///
+/// It owns the draft text, the focus and the send state on purpose. While those
+/// lived in ``ChatView``, every keystroke re-evaluated the whole chat screen —
+/// the transcript fold plus a `LazyVStack` diff over every realised row — which is
+/// why typing into a long conversation froze the app (field report:「输入框打字
+/// 就卡死」). Here a keystroke invalidates this view and nothing above it.
+private struct ChatComposer: View {
+    @ObservedObject var model: HostChatModel
+    /// A failure that belongs to the screen rather than to one send (a load, a
+    /// rename). It shares the banner with this view's own send failure, so the
+    /// user still sees one message at a time.
+    @Binding var screenFailure: DshError?
+    var onRetryScreen: () -> Void
+    var onShowModelPicker: () -> Void
+    var onSent: () -> Void
+
+    @State private var draft = ""
+    @State private var sendFailure: DshError?
+    @State private var attachmentFailure: String?
+    @State private var isSubmitting = false
+    @FocusState private var focused: Bool
+
+    private var canSubmit: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty
+    }
+
+    private var visibleError: DshError? {
+        sendFailure ?? screenFailure ?? model.lastError
+    }
+
+    /// What the chip says: the catalog's display name when known, the raw id
+    /// otherwise, and a plain "默认模型" while the session has no selection.
+    private var modelLabel: String {
+        guard let selection = model.selectedModel else { return "默认模型" }
+        if let info = model.catalog?.groups
+            .flatMap({ $0.models })
+            .first(where: { $0.provider == selection.provider && $0.id == selection.model }) {
+            return info.name
+        }
+        return selection.model
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DshSpacing.s) {
+            if let error = visibleError {
+                ErrorBanner(
+                    error: error,
+                    onRetry: { retry() },
+                    onDismiss: { dismissError() }
+                )
+                .transition(.opacity)
+            }
+            if let attachmentFailure {
+                ChatInlineWarning(text: attachmentFailure) {
+                    self.attachmentFailure = nil
+                }
+            }
+            if !model.attachments.isEmpty {
+                AttachmentStrip(attachments: $model.attachments, isEnabled: !model.isSending)
+            }
+            HStack(spacing: DshSpacing.s) {
+                modelChip
+                Spacer(minLength: 0)
+            }
+            bar
+        }
+        .padding(.horizontal, DshSpacing.l)
+        .padding(.top, DshSpacing.s)
+        .padding(.bottom, DshSpacing.s)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) {
+            DshColor.hairline.frame(height: DshMetrics.hairline)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("输入区")
+        .task(id: isSubmitting) {
+            // Watchdog: `isSending`/`isSubmitting` are cleared when `send` returns,
+            // and a send that never returns used to disable the composer for good.
+            guard isSubmitting else { return }
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard isSubmitting else { return }
+            isSubmitting = false
+            model.abortStuckSend()
+        }
+    }
+
+    private var bar: some View {
+        HStack(alignment: .bottom, spacing: DshSpacing.s) {
+            AttachmentPicker(
+                attachments: $model.attachments,
+                isEnabled: !model.isSending,
+                onError: { message in attachmentFailure = message }
+            )
+
+            TextField("给主机发消息…", text: $draft, axis: .vertical)
+                .font(DshFont.body)
+                .lineLimit(1...6)
+                .focused($focused)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, DshSpacing.m)
+                .padding(.vertical, 9)
+                .background(DshColor.well)
+                .clipShape(RoundedRectangle(cornerRadius: DshRadius.xl, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DshRadius.xl, style: .continuous)
+                        .strokeBorder(DshColor.hairline, lineWidth: 1)
+                )
+                .accessibilityLabel("消息输入框")
+                .accessibilityHint("输入消息后点发送。生成过程中发送会排队")
+
+            if model.isStreaming {
+                Button {
+                    Task { await model.stop() }
+                } label: {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 30, weight: .regular))
+                        .foregroundColor(DshColor.danger)
+                        .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("停止生成")
+                .accessibilityHint("中断这一轮，已经生成的内容会保留")
+            }
+
+            Button {
+                submit()
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 30, weight: .regular))
+                    .foregroundColor(canSubmit ? DshColor.accent : DshColor.textTertiary)
+                    .frame(minWidth: DshMetrics.hitTarget, minHeight: DshMetrics.hitTarget)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSubmit || isSubmitting)
+            .accessibilityLabel(model.isStreaming && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "排队发送"
+                : "发送")
+            .accessibilityHint(canSubmit ? "" : "先输入消息或添加附件")
+        }
+    }
+
+    /// The quick model switcher: one chip above the field, so the model in use is
+    /// always visible and one tap away — without leaving the conversation for
+    /// Settings, which only holds the *preferred* model anyway.
+    private var modelChip: some View {
+        Button {
+            onShowModelPicker()
+        } label: {
+            HStack(spacing: DshSpacing.xxs) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 11, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text(modelLabel)
+                    .font(DshFont.caption)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundColor(model.isStreaming ? DshColor.textTertiary : DshColor.textSecondary)
+            .padding(.horizontal, DshSpacing.s)
+            .padding(.vertical, 4)
+            .background(DshColor.well)
+            .clipShape(Capsule(style: .continuous))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(DshColor.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换模型，当前 \(modelLabel)")
+        .accessibilityHint(model.isStreaming
+            ? "生成过程中不能切换，等这一轮结束"
+            : "打开模型列表")
+    }
+
+    // MARK: Actions
+
     private func submit() {
         guard canSubmit, !isSubmitting, !model.isSending else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -912,7 +938,7 @@ struct ChatView: View {
                     model.removeAttachment(id: attachment.id)
                     AttachmentStaging.discard(attachment)
                 }
-                requestPin()
+                onSent()
             } catch {
                 sendFailure = DshError.normalize(error)
             }
@@ -920,24 +946,12 @@ struct ChatView: View {
         }
     }
 
-    private func stopStreaming() {
-        Task { await model.stop() }
-    }
-
     private func retry() {
         if sendFailure != nil {
             sendFailure = nil
             submit()
-        } else if loadFailure != nil {
-            loadFailure = nil
-            Task {
-                do {
-                    try await model.load()
-                } catch {
-                    loadFailure = DshError.normalize(error)
-                }
-                requestPin()
-            }
+        } else if screenFailure != nil {
+            onRetryScreen()
         } else {
             Task { await model.reload() }
         }
@@ -946,8 +960,8 @@ struct ChatView: View {
     private func dismissError() {
         if sendFailure != nil {
             sendFailure = nil
-        } else if loadFailure != nil {
-            loadFailure = nil
+        } else if screenFailure != nil {
+            screenFailure = nil
         } else {
             model.dismissError()
         }

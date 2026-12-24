@@ -29,7 +29,10 @@ public final class HostSession: ObservableObject, Identifiable {
     public let origin: URL
 
     /// Durable credential, `nil` for a host added by address but not paired yet.
-    public let credential: HostCredential?
+    ///
+    /// Mutable because the first read can fail for reasons that go away: the
+    /// Keychain answers nothing while the device is still locked right after launch.
+    public private(set) var credential: HostCredential?
 
     // MARK: Transport
 
@@ -78,6 +81,8 @@ public final class HostSession: ObservableObject, Identifiable {
     private var eventObservation: Task<Void, Never>?
     private var workspacePump: Task<Void, Never>?
     private let transportAdapter: HostTransport
+    /// Re-reads the stored credential when this session came up without one.
+    private let credentialProvider: (@MainActor () -> HostCredential?)?
 
     /// Whether this host holds a device token that can open a connection.
     public var hasCredential: Bool {
@@ -94,7 +99,11 @@ public final class HostSession: ObservableObject, Identifiable {
     /// Whether the device token is gone/refused and pairing is required.
     public var needsPairing: Bool { state == .unauthorized }
 
-    public init(host: HostRef, credential: HostCredential?) {
+    public init(
+        host: HostRef,
+        credential: HostCredential?,
+        credentialProvider: (@MainActor () -> HostCredential?)? = nil
+    ) {
         let origin = URL(string: host.id) ?? URL(fileURLWithPath: "/")
         // A host added by address has no device token yet. The auth client still
         // exists (so nothing downstream is optional) but every request fails
@@ -121,6 +130,7 @@ public final class HostSession: ObservableObject, Identifiable {
         self.eventsStream = events
         self.api = SessionApi(transport: httpCarrier, uploader: httpCarrier)
         self.transportAdapter = HostTransport(carrier: httpCarrier, mux: muxSocket, eventsStream: events)
+        self.credentialProvider = credentialProvider
         self.state = credential == nil ? .unauthorized : .idle
         self.sessions = []
         self.lastError = nil
@@ -189,6 +199,13 @@ public final class HostSession: ObservableObject, Identifiable {
 
     /// The body of one connection attempt; only ``connect()`` calls it.
     private func performConnect() async throws {
+        // The first Keychain read can be refused (the device is still locked right
+        // after launch). Ask once more before telling the user to pair a host that
+        // is already paired — that is what "reopen the app and it wants pairing
+        // again" turned out to be.
+        if !hasCredential, let refreshed = credentialProvider?() {
+            await adopt(refreshed)
+        }
         guard hasCredential else {
             state = .unauthorized
             let failure = DshError.needsPairing(
@@ -220,6 +237,15 @@ public final class HostSession: ObservableObject, Identifiable {
             startSupervisor()
             throw failure
         }
+    }
+
+    /// Adopts a credential that arrived after this session was created.
+    /// @param credential - the freshly loaded credential.
+    private func adopt(_ credential: HostCredential) async {
+        self.credential = credential
+        // `DeviceAuthClient` is an actor: the credential it signs with has to be
+        // replaced there too, or renewals keep using the empty one.
+        await auth.adopt(credential)
     }
 
     /// Connects if needed; failures are recorded in ``lastError``, not thrown.

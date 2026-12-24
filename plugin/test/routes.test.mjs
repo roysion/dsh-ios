@@ -188,6 +188,42 @@ test('pair, renew, probe and logout complete a device lifetime', async () => {
   }
 })
 
+test('renew says why a device is unusable, not just 401', async () => {
+  const harness = await startAccess()
+  try {
+    const paired = await harness.pairDevice()
+    const renew = token => fetch(`${harness.base}/ios/auth/renew`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ deviceToken: token }),
+    })
+
+    // An unknown token: this Host never registered it.
+    const unknown = await renew('not-a-token')
+    assert.equal(unknown.status, 401)
+    assert.equal((await unknown.json()).error, 'DEVICE_UNKNOWN')
+
+    // Revoked: the record is still on disk, it was taken away.
+    const record = harness.app.store.devices.get(paired.body.deviceId)
+    record.revokedAt = Date.now()
+    const revoked = await renew(paired.body.deviceToken)
+    assert.equal(revoked.status, 401)
+    assert.equal(
+      (await revoked.json()).error,
+      'DEVICE_REVOKED',
+      'a revoked device must not look like an unknown one: the phone pairs again either way, but the reason differs')
+
+    // Expired: past the device TTL.
+    delete record.revokedAt
+    record.expiresAt = Date.now() - 1
+    const expired = await renew(paired.body.deviceToken)
+    assert.equal(expired.status, 401)
+    assert.equal((await expired.json()).error, 'DEVICE_EXPIRED')
+  } finally {
+    await harness.close()
+  }
+})
+
 test('pairing failures use the contract codes and never DEVICE_LIMIT', async () => {
   const harness = await startAccess()
   try {

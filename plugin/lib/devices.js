@@ -168,7 +168,15 @@ export class DeviceStore {
       ...(nativeInstanceId === undefined ? {} : { nativeInstanceId }),
       tokenHash: sha256Hex(token),
     }
-    await this.#persist(record)
+    try {
+      await this.#persist(record)
+    } catch (error) {
+      // The write is atomic, but it can still fail *after* the rename (a directory
+      // fsync on Windows did exactly that). Leaving the file behind accumulated
+      // dead device records that no phone ever received a token for — see issue #1.
+      await this.#remove(join(this.dir, `${record.id}.json`)).catch(() => {})
+      throw error
+    }
     this.devices.set(record.id, record)
     this.persistedSeen.set(record.id, record.lastSeenAt)
     return { record, token }
@@ -202,6 +210,25 @@ export class DeviceStore {
       if (equalDigest(record.tokenHash, digest)) return record
     }
     return undefined
+  }
+
+  /**
+   * Why a presented token is not usable, so `renew` can answer "revoked" instead of
+   * "unknown": the client needs the difference to decide between "pair again" and
+   * "this Host forgot its sessions, just renew".
+   * @param {unknown} token - presented plaintext token.
+   * @returns {{record: Record<string, any>|undefined, reason: 'ok'|'revoked'|'expired'|'unknown'}} the match and its state.
+   */
+  inspectToken(token) {
+    if (typeof token !== 'string' || token === '') return { record: undefined, reason: 'unknown' }
+    const digest = sha256Hex(token)
+    for (const record of this.devices.values()) {
+      if (!equalDigest(record.tokenHash, digest)) continue
+      if (record.revokedAt !== undefined) return { record, reason: 'revoked' }
+      if (!(record.expiresAt > Date.now())) return { record, reason: 'expired' }
+      return { record, reason: 'ok' }
+    }
+    return { record: undefined, reason: 'unknown' }
   }
 
   /**

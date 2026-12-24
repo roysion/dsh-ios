@@ -159,11 +159,21 @@ export async function readJsonBody(req, limit) {
 
 /**
  * Write one file durably: a 0600 temporary file in the destination directory,
- * fsync of the file, rename over the destination, fsync of the directory.
+ * fsync of the file, rename over the destination, and a *best-effort* fsync of
+ * the directory.
+ *
+ * The directory fsync is best effort because it is not supported everywhere:
+ * Windows answers `EPERM` for `directoryHandle.sync()`. Letting that escape made
+ * every pairing on Windows fail *after* the device record had been renamed into
+ * place — the route returned 500 INTERNAL, the phone never received a token, and
+ * each retry left another dead device file behind (issue #1). A missing
+ * directory sync only weakens durability across a crash; failing the write is
+ * strictly worse.
  * @param {string} file - absolute destination path.
  * @param {string} text - complete content.
+ * @param {{ syncDirectory?: (directory: string) => Promise<void> }} [options] - test seam.
  */
-export async function writeFileAtomic(file, text) {
+export async function writeFileAtomic(file, text, options = {}) {
   const directory = dirname(file)
   await mkdir(directory, { recursive: true, mode: 0o700 })
   const temporary = join(directory, `.${basename(file)}.tmp-${process.pid.toString(36)}-${randomBytes(6).toString('hex')}`)
@@ -174,12 +184,48 @@ export async function writeFileAtomic(file, text) {
   } finally {
     await handle.close()
   }
-  await rename(temporary, file)
-  const directoryHandle = await open(directory, 'r')
+  await renameWithRetry(temporary, file)
   try {
-    await directoryHandle.sync()
+    await (options.syncDirectory ?? syncDirectoryContents)(directory)
+  } catch {
+    // Unsupported on this platform or file system; the rename already happened.
+  }
+}
+
+/** Errors a rename can hit while another process holds the destination. */
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY'])
+
+/**
+ * Rename, retrying the transient refusals.
+ *
+ * On Windows an indexer or a virus scanner can hold the destination open for a few
+ * milliseconds and the rename answers `EPERM`/`EBUSY`. Without the retry a pairing
+ * then fails on a busy machine for no reason the user could act on.
+ * @param {string} from - temporary path.
+ * @param {string} to - destination path.
+ */
+async function renameWithRetry(from, to) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      if (attempt >= 2 || !RENAME_RETRY_CODES.has(error?.code)) throw error
+      await new Promise(resolve => { setTimeout(resolve, 15 * (attempt + 1)) })
+    }
+  }
+}
+
+/**
+ * Flush a directory entry so the rename survives a crash.
+ * @param {string} directory - directory to sync.
+ */
+async function syncDirectoryContents(directory) {
+  const handle = await open(directory, 'r')
+  try {
+    await handle.sync()
   } finally {
-    await directoryHandle.close()
+    await handle.close()
   }
 }
 
