@@ -43,8 +43,10 @@ dsh plugin --profile web add \
 ```
 
 `https://github.com/roysion/dsh-ios/releases/latest/download/dsh-ios-access-0.2.3.tgz`
-is not a stable alias — a tarball install pins exactly what you fetched, so use
-the versioned URL and re-install to move to a newer one.
+is not a stable alias, and now resolves to nothing at all: plugin releases are
+published as pre-releases (see below), so `latest` is the *app* release. A tarball
+install pins exactly what you fetched — use the versioned URL and re-install to
+move to a newer one.
 
 Plugin releases are published as **pre-releases** on purpose: this repository also
 publishes the app (`v0.1.12`), and GitHub's `releases/latest` — which the app's
