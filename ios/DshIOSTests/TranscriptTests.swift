@@ -226,13 +226,16 @@ final class TranscriptTests: XCTestCase {
 
     // MARK: One row per run of tool calls
 
-    private func toolPair(seq: Int, callId: String) -> [JSONValue] {
-        [
-            durableEvent(seq: seq, type: "tool/call", data: .object([
-                "callId": .string(callId),
-                "name": .string("bash"),
-                "arguments": .string(#"{"command":"ls"}"#),
-            ])),
+    private func toolPair(seq: Int, callId: String, turn: Int? = nil, step: Int? = nil) -> [JSONValue] {
+        var call: [String: JSONValue] = [
+            "callId": .string(callId),
+            "name": .string("bash"),
+            "arguments": .string(#"{"command":"ls"}"#),
+        ]
+        if let turn { call["turn"] = .number(Double(turn)) }
+        if let step { call["step"] = .number(Double(step)) }
+        return [
+            durableEvent(seq: seq, type: "tool/call", data: .object(call)),
             durableEvent(seq: seq + 1, type: "tool/result", data: .object([
                 "message": .object([
                     "toolCallId": .string(callId),
@@ -240,6 +243,62 @@ final class TranscriptTests: XCTestCase {
                 ]),
             ])),
         ]
+    }
+
+    /// One model step's settled message, the way DSH's loop emits it: a text block
+    /// (often empty when the step only calls tools) plus its turn/step.
+    private func assistantStep(seq: Int, turn: Int, step: Int, text: String) -> JSONValue {
+        durableEvent(seq: seq, type: "assistant/message", data: .object([
+            "turn": .number(Double(turn)),
+            "step": .number(Double(step)),
+            "message": .object([
+                "content": .array(text.isEmpty ? [] : [.object(["type": .string("text"), "text": .string(text)])]),
+            ]),
+        ]))
+    }
+
+    func testToolCallsOfAdjacentStepsInOneTurnFoldIntoOneRow() {
+        let model = makeModel()
+        var events: [JSONValue] = [userMessage(seq: 1, text: "go")]
+        var seq = 2
+        for step in 1...3 {
+            // DSH runs one model step per tool batch, so a step's (empty) assistant
+            // message lands between two tool calls. Dropping those is what keeps the
+            // tool rows adjacent — and adjacent is what folds.
+            events.append(assistantStep(seq: seq, turn: 1, step: step, text: ""))
+            events += toolPair(seq: seq + 1, callId: "c\(step)", turn: 1, step: step)
+            seq += 3
+        }
+        model.apply(followFrame: snapshot(cursor: seq, events: events))
+
+        XCTAssertEqual(model.items.filter { $0.role == .tool }.count, 3)
+        XCTAssertEqual(model.rows.count, 2, "one user row plus one folded run")
+        guard case .tools(let group)? = model.rows.last else {
+            return XCTFail("three bash calls in one turn must fold into one row")
+        }
+        XCTAssertEqual(group.count, 3)
+        XCTAssertEqual(group.map(\.step), [1, 2, 3])
+    }
+
+    func testToolCallsOfDifferentTurnsDoNotFoldTogether() {
+        let model = makeModel()
+        model.apply(followFrame: snapshot(cursor: 8, events:
+            [userMessage(seq: 1, text: "one")]
+            + toolPair(seq: 2, callId: "a", turn: 1, step: 1)
+            + toolPair(seq: 4, callId: "b", turn: 1, step: 2)
+            + [userMessage(seq: 6, text: "two")]
+            + toolPair(seq: 7, callId: "c", turn: 2, step: 1)
+            + toolPair(seq: 9, callId: "d", turn: 2, step: 2)))
+
+        // Two turns, each with a pair of calls: the user message between them breaks
+        // the run the same way a visible reply does.
+        XCTAssertEqual(model.rows.count, 4)
+        if case .tools(let first) = model.rows[1] { XCTAssertEqual(first.count, 2) } else {
+            XCTFail("turn 1's calls fold together")
+        }
+        if case .tools(let second) = model.rows[3] { XCTAssertEqual(second.count, 2) } else {
+            XCTFail("turn 2's calls fold together")
+        }
     }
 
     func testARunOfBashCallsIsOneRow() {

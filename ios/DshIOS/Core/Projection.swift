@@ -134,6 +134,13 @@ public struct ChatItem: Identifiable, Equatable, Sendable {
     public let role: Role
     /// Durable log `seq`; `nil` for live drafts and local notices.
     public let seq: Int?
+    /// Which turn this row belongs to, when the event says.
+    ///
+    /// A turn is one user prompt and everything it caused; DSH folds the work of a
+    /// turn into one process run, so the fold needs the boundary.
+    public var turn: Int?
+    /// Which model step of the turn, when the event says.
+    public var step: Int?
     public let time: Date?
     public var text: String
     public var reasoning: String
@@ -153,6 +160,8 @@ public struct ChatItem: Identifiable, Equatable, Sendable {
         id: String,
         role: Role,
         seq: Int? = nil,
+        turn: Int? = nil,
+        step: Int? = nil,
         time: Date? = nil,
         text: String = "",
         reasoning: String = "",
@@ -170,6 +179,8 @@ public struct ChatItem: Identifiable, Equatable, Sendable {
         self.id = id
         self.role = role
         self.seq = seq
+        self.turn = turn
+        self.step = step
         self.time = time
         self.text = text
         self.reasoning = reasoning
@@ -219,18 +230,29 @@ public enum ChatRow: Identifiable, Equatable {
     }
 
     /// Folds runs of consecutive `.tool` items into one row.
+    ///
+    /// A run belongs to one turn: DSH folds the work of a turn into one process
+    /// group (its agent loop runs one model step per tool batch, so the tool rows of
+    /// one turn arrive separated only by assistant rows that carry no visible text —
+    /// and those are already dropped above).
     /// @param items - the transcript in order.
     /// @returns the rows to render.
     public static func group(_ items: [ChatItem]) -> [ChatRow] {
         var rows: [ChatRow] = []
         var pending: [ChatItem] = []
+        var pendingTurn: Int?
         func flush() {
             guard !pending.isEmpty else { return }
             rows.append(pending.count == 1 ? .item(pending[0]) : .tools(pending))
             pending.removeAll(keepingCapacity: true)
+            pendingTurn = nil
         }
         for item in items {
             if item.role == .tool {
+                if let turn = item.turn, let open = pendingTurn, turn != open {
+                    flush()
+                }
+                if pending.isEmpty { pendingTurn = item.turn }
                 pending.append(item)
             } else {
                 flush()
@@ -1216,6 +1238,8 @@ public final class HostChatModel: ObservableObject, ChatModel {
             id: "a\(event.seq)",
             role: .assistant,
             seq: event.seq,
+            turn: event.data.int("turn"),
+            step: event.data.int("step"),
             time: event.time,
             text: text,
             reasoning: reasoning,
@@ -1251,6 +1275,8 @@ public final class HostChatModel: ObservableObject, ChatModel {
             id: "tool-call:\(event.seq):\(callId)",
             role: .tool,
             seq: event.seq,
+            turn: event.data.int("turn"),
+            step: event.data.int("step"),
             time: event.time,
             streaming: status == .streaming,
             toolName: event.data.string("name") ?? "tool",

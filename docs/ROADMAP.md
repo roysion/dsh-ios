@@ -478,3 +478,32 @@ Deliberately still open:
 - The update checksum gate is still skipped when no digest was published, four
   settings RPCs still share one `do/catch`, and swipe actions can still overflow
   a narrow row (all recorded in Phase 9/10).
+
+## Phase 13 — Field report 8: pairing on Windows, renew timeouts, DSH parity, typing
+
+| Report | What was actually wrong | Fix |
+|---|---|---|
+| 「Windows 一直显示须配对」 (issue #1) | `writeFileAtomic` fsynced the *directory* after the rename, and Windows answers `EPERM` for that. The pairing route therefore returned 500 INTERNAL **after** the device record had been written: the phone never got a token and every retry left another dead record behind | the directory fsync is best effort (a durability nuance, not a reason to fail the write), `rename` retries the transient `EPERM/EBUSY/EACCES` a scanner causes, `create()` rolls the file back when persisting fails, and `instanceId` normalizes the path so a Windows spelling change is not「主机身份已变化」 |
+| 「首页经常提示 操作失败 /ios/auth/renew: time out」 | renewal had a 30 s timeout, no retry and no cooldown, and it gates the first request after a cold start **and** every reconnect step (0.5/1/2/4/8/10 s) — so a sleeping host produced a timeout per tap. Worse, any 401 was read as "the user must pair again" (`UNAUTHENTICATED` was in `needsPairing`), and a refused WebSocket upgrade (401/403) did the same **without** trying to renew, so one lost race after a plugin restart pinned the host to 配对 | a 401 is now `auth/session-expired` and retryable; only `/ios/auth/renew` upgrades a 401 to a pairing error, using the plugin's new `DEVICE_UNKNOWN` / `DEVICE_REVOKED` / `DEVICE_EXPIRED`; the upgrade refusal stays retryable (the supervisor reconnects and renews); renew has an 8 s timeout, one transient retry, a 2 s cooldown between failed attempts, and every error code gained a Chinese headline instead of「操作失败」 |
+| 「后台结束再打开经常提示需配对」 | a Keychain read that failed (device still locked right after launch) was cached as "this host has no credential" for the rest of the process, and `HostSession` kept the `nil` it was created with | a failed read is no longer cached as a miss, and the session re-reads the credential on every connect (`credentialProvider`) instead of demanding a re-pair |
+| 「同一阶段的 bash 要全部收缩成一条」 | DSH's agent loop runs **one model step per tool batch**, so a step's `assistant/message` lands between two `bash` calls. The phone appended a row for every such message — even when it had nothing to show — which broke the run of consecutive tool rows, so each call stayed its own row | the transcript is now a projection of what DSH shows: only append-surface events become rows, an assistant message with no visible block is dropped, a retried attempt replaces its `${turn}:${step}` row, and a run of tool calls is keyed by turn. Three bash calls in one turn now render as one row |
+| 「dsh 上没显示的条目手机上也会显示」 | the phone rendered every event it received: injected context (`user/message` with `source.kind != user` — skill bodies, AGENTS.md, file-change notices, retry triggers), compaction checkpoints, replacement-surface rewrites, empty assistant bubbles, and a notice row for `blocked` and for a plain user stop | all of those are gone; `turn/end` now matches DSH (`error`, `interrupted`, `max-tokens` and a sign-out aborted turn keep a row; `completed`/`blocked`/`forked`/user-stop do not) |
+| 「输入框打字就卡死，发信息就卡死」 | the draft text, the focus and the send state lived in `ChatView`, so **every keystroke re-evaluated the whole screen**: the transcript fold over every item plus a `LazyVStack` diff over every realised row. The fold itself was a computed property, so it ran per body pass even when nothing in the transcript had changed | the composer is its own view owning the draft, focus, send state and watchdog; the fold is computed once per `items` rebuild (`ChatRow`) and published; a streamed tool call leaves the draft as soon as its durable row lands, and a replayed stream chunk can no longer revive a committed reply |
+
+Verification: **83 Swift tests, 0 failures** on the Linux harness (7 new: one row
+per turn's tool run, adjacent steps folding, turns not folding together, the
+committed call leaving the draft, DSH's hidden entries, DSH's turn notices, a
+retried attempt replacing its row) and **107 plugin tests, 0 failures**. The macOS
+gate (`ios-tests.yml`, run `51499002570`) compiled the whole app target and passed
+on commit `05dcab40`, and `Plugin CI` (`51499002561`) passed on the same commit.
+
+Deliberately still open after this round:
+
+- DSH also folds a turn's tool run behind a one-line header that counts what ran
+  ("3 个命令 · 运行命令"); the phone's collapsed row says the same thing, but the
+  single-call case is still a plain row rather than a one-line fold header.
+- The transcript is a flat list: DSH's "process area" also hides *reasoning* inside
+  the fold. Reasoning stays on the assistant rows here (collapsed behind a
+  disclosure), because that is what users asked for in Phase 8.
+- `UpdateCoordinator`'s per-sample re-render and the in-memory-only diagnostics
+  export from Phase 12 are still open.
