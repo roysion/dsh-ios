@@ -198,6 +198,24 @@ struct RunningVersion: Equatable, Sendable {
 enum UpdateFeed {
     /// `GET /repos/roysion/dsh-ios/releases/latest` (CONTRACT §0: repo id).
     static let endpoint = URL(string: "https://api.github.com/repos/roysion/dsh-ios/releases/latest")!
+    /// `GET /repos/roysion/dsh-ios/releases` — the fallback feed.
+    ///
+    /// The repository publishes two lines of releases: the app (`v1.2.3`) and the
+    /// access plugin (`plugin-v0.2.3`). GitHub's `latest` is the newest release of
+    /// the *repository*, so a plugin release published after an app release made
+    /// `latest` point at a tarball and the card reported "该版本没有附带可安装的 ipa
+    /// 文件" for something the phone can never install. When `latest` is not an app
+    /// release, the list is scanned for the newest one that is.
+    static let listEndpoint = URL(string: "https://api.github.com/repos/roysion/dsh-ios/releases?per_page=20")!
+    /// Whether a tag names an app release rather than a plugin one.
+    /// @param tag - the release tag.
+    /// @returns true for `v<digits and dots>` only.
+    static func isAppTag(_ tag: String) -> Bool {
+        guard tag.hasPrefix("v") else { return false }
+        let rest = tag.dropFirst()
+        guard rest.first?.isNumber == true else { return false }
+        return rest.allSatisfy { $0.isNumber || $0 == "." }
+    }
     /// GitHub asks API clients to be gentle; one poll per half hour is plenty for
     /// a manually installed app, and it keeps the anonymous hourly quota free.
     static let minimumCheckInterval: TimeInterval = 30 * 60
@@ -479,6 +497,7 @@ final class UpdateChecker: ObservableObject {
     private let transport: UpdateHTTPTransport
     private let defaults: UserDefaults
     private let endpoint: URL
+    private let listEndpoint: URL
     private let now: () -> Date
     private var etag: String?
 
@@ -487,12 +506,14 @@ final class UpdateChecker: ObservableObject {
         defaults: UserDefaults = .standard,
         version: RunningVersion = .current,
         endpoint: URL = UpdateFeed.endpoint,
+        listEndpoint: URL = UpdateFeed.listEndpoint,
         now: @escaping () -> Date = { Date() }
     ) {
         self.transport = transport
         self.defaults = defaults
         self.version = version
         self.endpoint = endpoint
+        self.listEndpoint = listEndpoint
         self.now = now
         self.lastChecked = defaults.object(forKey: UpdateFeed.DefaultsKey.lastChecked) as? Date
         self.etag = defaults.string(forKey: UpdateFeed.DefaultsKey.etag)
@@ -625,6 +646,12 @@ final class UpdateChecker: ObservableObject {
             } catch {
                 throw UpdateError.decoding("GitHub 的更新信息无法解析。")
             }
+            // `latest` answered with a release this client cannot install (the plugin
+            // line): ask for the list and take the newest app release instead of
+            // telling the user their update has no IPA.
+            if !Self.isInstallableAppRelease(payload), let fallback = await newestAppRelease() {
+                return apply(fallback, respectingSkip: respectingSkip)
+            }
             return apply(payload, respectingSkip: respectingSkip)
         } catch let error as UpdateError {
             DiagnosticsLog.shared.record("updates", "check failed: \(error.userMessage)")
@@ -636,6 +663,39 @@ final class UpdateChecker: ObservableObject {
             phase = .failed(wrapped.userMessage)
             return nil
         }
+    }
+
+    /// Whether one release is an app release this client can install.
+    /// @param payload - one release payload.
+    /// @returns true for a non-draft `v*` release carrying an `.ipa` asset.
+    static func isInstallableAppRelease(_ payload: GitHubReleasePayload) -> Bool {
+        guard payload.draft != true, UpdateFeed.isAppTag(payload.tagName) else { return false }
+        return payload.assets.contains { $0.name.lowercased().hasSuffix(".ipa") }
+    }
+
+    /// Reads the newest installable app release out of the release list.
+    /// @returns the release, or `nil` when the list cannot be read or holds none.
+    private func newestAppRelease() async -> GitHubReleasePayload? {
+        var request = URLRequest(url: listEndpoint)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.setValue("DshIOS/\(version.displayText)", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await transport.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let payloads = try? JSONDecoder().decode([GitHubReleasePayload].self, from: data) else {
+            DiagnosticsLog.shared.record("updates", "release list unreadable")
+            return nil
+        }
+        // The API returns releases newest first, so the first match is the newest.
+        guard let release = payloads.first(where: { Self.isInstallableAppRelease($0) }) else {
+            DiagnosticsLog.shared.record("updates", "release list holds no installable app release")
+            return nil
+        }
+        DiagnosticsLog.shared.record("updates", "latest is not an app release; using \(release.tagName)")
+        return release
     }
 
     /// Turns a decoded payload into a `.available` phase (or `.idle`).

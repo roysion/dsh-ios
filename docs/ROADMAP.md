@@ -657,3 +657,25 @@ Six defects, each reproduced against a fake upstream before it was fixed:
 `plugin-v0.2.3` ships it: **111 plugin tests** (109 → 111 — the management prefix
 must 404 for a paired device, and a revoked device must stay revoked across a
 restart).
+
+### Two release lines share one `latest`
+
+This repository publishes two things: the app (`v0.1.12`) and the access plugin
+(`plugin-v0.2.3`). GitHub's `GET /releases/latest` answers with the newest release
+of the *repository*, so publishing `plugin-v0.2.3` an hour after `v0.1.12` made the
+phone's update card say 「该版本没有附带可安装的 ipa 文件」 — it was reading a
+tarball release. Both ends are fixed:
+
+- plugin releases are now published as **pre-releases**, so `latest` stays the app;
+- `UpdateChecker` stopped trusting `latest`: when the answer is not a non-draft
+  `v*` release carrying an `.ipa` asset, it reads `/releases?per_page=20` and takes
+  the newest release that is (`UpdateFeed.isAppTag` keeps the two tag families
+  apart). `UpdateCheckerTests` covers the fallback, the no-second-request path, and
+  the tag split.
+
+The plugin's own update channel is a separate matter, and it is a DSH rule rather
+than a bug: the plugin manager only lists versions for a bundle installed from a
+registry (`update: 'registry'`) or from a pinned git commit (`update: 'git'`) —
+this profile installs it from a `link:`, so there is nothing to compare a version
+against and the GUI shows no Update. `docs/PLUGIN-INSTALL.md` §D records the two
+steps that change that (publish `dsh-ios-access` to npm, then install it by name).

@@ -46,6 +46,12 @@ dsh plugin --profile web add \
 is not a stable alias — a tarball install pins exactly what you fetched, so use
 the versioned URL and re-install to move to a newer one.
 
+Plugin releases are published as **pre-releases** on purpose: this repository also
+publishes the app (`v0.1.12`), and GitHub's `releases/latest` — which the app's
+update card reads — is the newest release of the *repository*, not of the app line.
+Before that convention a `plugin-v0.2.3` published after `v0.1.12` made the phone
+report that its update had no installable IPA.
+
 ### Option B — a pinned git commit (needs git + network)
 
 ```sh
@@ -81,6 +87,24 @@ dsh plugin --profile web add dsh-ios-access@^0.2.3
 That is the only form DSH can update from its own UI (see below), so it is the
 form worth publishing for.
 
+Two steps enable it, and only the first needs an npm account:
+
+1. publish once — either from a machine already logged in
+   (`cd plugin && npm publish`) or from CI: store an npm automation token as the
+   repository secret `NPM_TOKEN`, then run **Publish Plugin to npm**
+   (`plugin-publish.yml`, dispatch input `dry_run` first) on the `plugin-v*` tag;
+2. re-install the bundle from the registry so the profile holds a registry spec
+   instead of the local link:
+
+   ```sh
+   dsh plugin --profile web add dsh-ios-access@0.2.3
+   ```
+
+The Web GUI then lists this bundle's versions and offers **Update** for each new
+`npm publish`. Until both steps are done, the tarball and checkout installs below
+stay the only way to get a new version — DSH has no way to compare a `link:` or a
+tarball to anything published.
+
 ## Updating: DSH has no auto-update
 
 Verified against this DSH version's source: **nothing re-resolves, upgrades, or
@@ -108,7 +132,7 @@ Then confirm the bundle is live:
 
 ```sh
 dsh plugin --profile web why dsh-ios-access
-curl -s http://127.0.0.1:3445/ios/health     # {"ok":true,…,"version":"0.2.1"}
+curl -s http://127.0.0.1:3445/ios/health     # {"ok":true,…,"version":"0.2.3"}
 ```
 
 The settings page is **Settings → iOS access** in the Web GUI; it appears once
