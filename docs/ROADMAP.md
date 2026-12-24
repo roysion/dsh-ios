@@ -225,7 +225,7 @@ Not yet verified, and why:
 
 ## Release ledger
 
-Older tags are recorded in Phase 4; these are the last two.
+Older tags are recorded in Phase 4; everything from `v0.1.3` on is listed here.
 
 | Tag | Build | `DshIOS-unsigned.ipa` | SHA-256 | How it was verified |
 |---|---|---|---|---|
@@ -237,6 +237,7 @@ Older tags are recorded in Phase 4; these are the last two.
 | `v0.1.8` | 19 | 2,066,802 B | `bb5893d5…1ac6` | **76 simulator tests, 0 failures** on `ecfef42` (run `51256197548`, first attempt) and the IPA built + packaged by tag run `51256310304` on the same commit; the downloaded IPA re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, plist re-read: 0.1.8, **DSH-IOS**, min iOS 16.0 |
 | `v0.1.9` | 21 | 2,100,202 B | `5f416115…630b8` | **76 simulator tests, 0 failures** on `ff257849` (run `51374170634`, `Executed 76 tests, with 0 failures`, `** TEST SUCCEEDED **`) and the IPA built + packaged by tag run `51376605226` on the same commit — every step green including the Info.plist contract and the "no `_CodeSignature`" assertions. The downloaded IPA was re-hashed here to the published `SHA256SUMS` and GitHub's asset digest, and its plist re-read: 0.1.9, **DSH-IOS**, `dev.dshios.client`, min iOS 16.0, `NSAppTransportSecurity:NSAllowsLocalNetworking=true` (so a plaintext LAN host still connects), `NSBonjourServices: _dships._tcp`, both `AppIcon*.png` present, and no `_CodeSignature` (unsigned, as the workflow requires) |
 | `v0.1.10` | 22 | 2,114,306 B | `4d10b24a…b741` | **86 simulator tests, 0 failures** on `230fa388` (run `51506967269`: `Executed 86 tests, with 0 failures`, `** TEST SUCCEEDED **`) and the IPA built + packaged by tag run `51508434225` on the same commit — every step green, including the Info.plist contract and the "no `_CodeSignature`" assertion. The downloaded IPA was re-hashed here to the published `SHA256SUMS` (identical) and its plist re-read: 0.1.10, build 22, **DSH-IOS**, `dev.dshios.client`, min iOS 16.0, `NSAppTransportSecurity:NSAllowsLocalNetworking=true`, `NSBonjourServices: _dships._tcp`, no `_CodeSignature`. Ships the Phase 13 fixes; the plugin they need is `plugin-v0.2.1` |
+| `v0.1.11` | 23 | 2,113,898 B | `48b1dd3c…4cb2` | **87 simulator tests, 0 failures** on `81bf50eb` (run `51517961285`, attempt 2: `Executed 87 tests, with 0 failures`, `** TEST SUCCEEDED **`) and the IPA built + packaged by tag run `51515464787` on the same commit — every step green, including the Info.plist contract and the "no `_CodeSignature`" assertion. The downloaded IPA was re-hashed here to the published `SHA256SUMS` (identical) and its `Info.plist` re-read out of the archive: 0.1.11, build 23, **DSH-IOS**, `dev.dshios.client`, min iOS 16.0, `NSAppTransportSecurity:NSAllowsLocalNetworking=true`, `NSBonjourServices: _dships._tcp`, `CFBundleURLTypes: dshios`, `UIFileSharingEnabled`, both `AppIcon*.png`, 8 archive entries and neither `_CodeSignature` nor `embedded.mobileprovision`. Ships the Phase 13 second and third passes; the plugin they need is `plugin-v0.2.2` |
 
 `v0.1.4` took a detour worth recording, because it changes what a red build
 means. Its tag-triggered run never reached a runner: `The job was not acquired
@@ -257,6 +258,20 @@ up within a minute. The eighth attempt actually ran: **76 tests, 0 failures** on
 `db4c318`, with no `error:` lines in the log. The lesson is worth keeping: a red
 macOS job can mean *nothing was executed at all*, and only the job's annotations
 (`not acquired by Runner` vs. a real step failure) tell the two apart.
+
+`v0.1.11` hit the same queue three times: run `51513302458` and run
+`51517961285` attempt 1 each waited out the ~15-minute acquisition window and
+were cancelled with the same annotation, before attempt 2 of the second run got
+a runner and executed all 87 tests. `v0.1.11` is also the first tag whose
+plugin-side fixes actually reached this NAS. The profile links `dsh-ios-access`
+straight from the checkout, so the bundle's files were current while the
+**running fiber still served the code it had loaded at boot** — `/ios/health`
+answered `version: "0.2.0"` even though `plugin/lib/util.js` said `0.2.2`.
+Reloading that one entry (`plugin_manager` disable → enable) moved the live
+listener to `0.2.2` with the pairing state intact: same `instanceId`, and
+`~/.dsh/ios-access/devices/` untouched, so no phone had to pair again. Without
+that step a phone keeps talking to pre-`0.2.1` auth code no matter which app
+build is installed.
 
 ## Phase 8 — Field report 3: the composer, the icon, another DSH
 
